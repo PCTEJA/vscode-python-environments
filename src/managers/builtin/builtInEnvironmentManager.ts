@@ -672,7 +672,11 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
             // runs before anything changes in memory, and the write is conditional on the
             // entry still being the one the guard read, so a selection saved while the
             // guard was reading is neither overwritten in storage nor displaced in memory.
-            // The in-memory selection only changes once the write has landed.
+            // The in-memory selection only changes once the write has landed, and only
+            // when the stored pick is still the one just written: a selection saved while
+            // the write was in flight wins, so the write's success alone does not make
+            // this selection current. The re-read and the memory update run in the same
+            // synchronous block, so no writer can land between them.
             if (environment && options?.explicit === false) {
                 const saved = await getPersistedVenvSelectionForWorkspace(pw.uri.fsPath);
                 if (saved?.explicit) {
@@ -685,6 +689,10 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                     false,
                 );
                 if (!persisted) {
+                    return;
+                }
+                const current = await getPersistedVenvSelectionForWorkspace(pw.uri.fsPath);
+                if (!current || normalizePath(current.path) !== normalizePath(environment.environmentPath.fsPath)) {
                     return;
                 }
             }
@@ -718,7 +726,10 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
             // write is conditional on each entry still being the one the guard read, so a
             // selection saved while the guard was reading is neither overwritten in storage
             // nor displaced in memory. The in-memory selection only changes for the
-            // workspaces the write actually landed for.
+            // workspaces the write actually landed for, and only when the stored pick is
+            // still the one just written: a selection saved while the write was in flight
+            // wins. The re-read and the memory update run in the same synchronous block,
+            // so no writer can land between them.
             let written = projects.map((p) => p.uri.fsPath);
             if (environment && options?.explicit === false) {
                 const expected = new Map<string, { path: string; explicit: boolean } | undefined>();
@@ -736,6 +747,15 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                     environment.environmentPath.fsPath,
                     false,
                 );
+                const writtenPath = normalizePath(environment.environmentPath.fsPath);
+                const stillCurrent: string[] = [];
+                for (const fsPath of written) {
+                    const current = await getPersistedVenvSelectionForWorkspace(fsPath);
+                    if (current && normalizePath(current.path) === writtenPath) {
+                        stillCurrent.push(fsPath);
+                    }
+                }
+                written = stillCurrent;
             }
 
             const writtenSet = new Set(written);
