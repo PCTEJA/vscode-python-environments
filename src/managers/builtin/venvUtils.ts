@@ -243,6 +243,15 @@ export async function setVenvForWorkspace(
                 explicit = true;
             }
         }
+        // An activated environment is an explicit user choice too: when the environment
+        // being saved is the activated one (or lives inside it), keep it explicit even
+        // when nothing was persisted for the workspace yet.
+        if (!explicit && process.env.VIRTUAL_ENV) {
+            const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
+            if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+                explicit = true;
+            }
+        }
         data[fsPath] = { path: envPath, explicit };
     } else {
         delete data[fsPath];
@@ -263,6 +272,12 @@ export async function setVenvForWorkspaces(
             if (!flag) {
                 const saved = toVenvWorkspaceSelection(data[s]);
                 if (saved?.explicit && normalizePath(saved.path) === normalizePath(envPath)) {
+                    flag = true;
+                }
+            }
+            if (!flag && process.env.VIRTUAL_ENV) {
+                const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
+                if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
                     flag = true;
                 }
             }

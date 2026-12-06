@@ -236,15 +236,108 @@ suite('VenvManager auto-selection for a project', () => {
             path: toolsVenv.environmentPath.fsPath,
             explicit: false,
         });
-        const find = sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv]);
+        const find = sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([]);
+        const resolve = sinon.stub(venvUtils, 'resolveVenvPythonEnvironmentPath').resolves(toolsVenv);
+        const setWorkspace = sinon.stub(venvUtils, 'setVenvForWorkspace').resolves();
         const manager = await createManager();
 
         assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
 
-        find.resolves([toolsVenv]);
+        find.resolves([]);
         await manager.refresh(undefined);
 
         assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+        assert.strictEqual(resolve.callCount, 2, 'the saved environment is resolved from its path, not discovery');
+        sinon.assert.notCalled(setWorkspace);
+    });
+
+    test('does not rewrite a saved explicit pick when re-saving it as automatic', async () => {
+        const originalVirtualEnv = process.env.VIRTUAL_ENV;
+        delete process.env.VIRTUAL_ENV;
+        try {
+            const toolsVenv = makeVenv(venvIn('tools'), '3.13.15');
+            (venvUtils.getVenvForWorkspace as sinon.SinonStub).resolves(toolsVenv.environmentPath.fsPath);
+            (venvUtils.getVenvSelectionForWorkspace as sinon.SinonStub).resolves({
+                path: toolsVenv.environmentPath.fsPath,
+                explicit: true,
+            });
+            sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv]);
+            const setWorkspace = sinon.stub(venvUtils, 'setVenvForWorkspace').resolves();
+            const manager = await createManager();
+
+            // Startup re-saves the recovered pick as automatic.
+            await manager.set(projectUri, toolsVenv, undefined, { explicit: false });
+
+            sinon.assert.notCalled(setWorkspace);
+            assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+        } finally {
+            if (originalVirtualEnv !== undefined) {
+                process.env.VIRTUAL_ENV = originalVirtualEnv;
+            }
+        }
+    });
+
+    test('does not let a discovery replacement overwrite an explicit selection made during the refresh', async () => {
+        const originalVirtualEnv = process.env.VIRTUAL_ENV;
+        delete process.env.VIRTUAL_ENV;
+        try {
+            const toolsVenv = makeVenv(venvIn('tools'), '3.13.15');
+            const rootVenv = makeVenv(venvIn(), '3.14.8');
+            (venvUtils.getVenvForWorkspace as sinon.SinonStub).resolves(toolsVenv.environmentPath.fsPath);
+            const selectionStub = venvUtils.getVenvSelectionForWorkspace as sinon.SinonStub;
+            selectionStub.resolves({ path: toolsVenv.environmentPath.fsPath, explicit: false });
+            const find = sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv]);
+            const setWorkspace = sinon.stub(venvUtils, 'setVenvForWorkspace').resolves();
+            const manager = await createManager();
+
+            // Pause the refresh at the re-read that guards the replacement write.
+            let readCount = 0;
+            let releaseReread!: () => void;
+            const rereadGate = new Promise<void>((resolve) => {
+                releaseReread = resolve;
+            });
+            let rereadReachedResolve!: () => void;
+            const rereadReached = new Promise<void>((resolve) => {
+                rereadReachedResolve = resolve;
+            });
+            selectionStub.callsFake(async () => {
+                readCount++;
+                if (readCount === 2) {
+                    rereadReachedResolve();
+                    await rereadGate;
+                }
+                return { path: toolsVenv.environmentPath.fsPath, explicit: false };
+            });
+            find.resolves([toolsVenv, rootVenv]);
+            const events: DidChangeEnvironmentEventArgs[] = [];
+            manager.onDidChangeEnvironment((e) => events.push(e));
+            const callsBefore = setWorkspace.callCount;
+
+            const refreshing = manager.refresh(undefined);
+            await rereadReached;
+
+            // The user explicitly selects the nested environment while the refresh is paused.
+            await manager.set(projectUri, toolsVenv, undefined, { explicit: true });
+            releaseReread();
+            await refreshing;
+
+            assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+            const refreshWrites = setWorkspace.getCalls().slice(callsBefore);
+            assert.strictEqual(refreshWrites.length, 1, 'only the explicit user selection is written');
+            assert.deepStrictEqual(refreshWrites[0].args, [
+                projectUri.fsPath,
+                toolsVenv.environmentPath.fsPath,
+                true,
+            ]);
+            assert.ok(
+                events.every((e) => e.new?.envId.id !== rootVenv.envId.id),
+                'the refresh must not publish the replacement',
+            );
+        } finally {
+            if (originalVirtualEnv !== undefined) {
+                process.env.VIRTUAL_ENV = originalVirtualEnv;
+            }
+        }
     });
 
     test('startup re-saving a recovered explicit pick does not let a later refresh replace it', async () => {

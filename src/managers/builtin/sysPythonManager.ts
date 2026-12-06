@@ -69,6 +69,7 @@ export class SysPythonManager implements EnvironmentManager {
 
     private collection: PythonEnvironment[] = [];
     private readonly fsPathToEnv: Map<string, PythonEnvironment> = new Map();
+    private readonly projectSelectionRevisions = new Map<string, number>();
     private globalEnv: PythonEnvironment | undefined;
     private pymanagerPaths = new Set<string>();
     private retainedPymanagerPaths = new Set<string>();
@@ -187,7 +188,7 @@ export class SysPythonManager implements EnvironmentManager {
                 this.collection = inventory.collection;
                 this.pymanagerPaths = inventory.pymanagerPaths;
                 this.retainedPymanagerPaths = inventory.retainedPymanagerPaths;
-                await this.loadEnvMap();
+                await this.loadEnvMap(new Map(this.projectSelectionRevisions));
 
                 const args = [
                     ...discard.map((e) => ({ environment: e, kind: EnvironmentChangeKind.remove })),
@@ -375,7 +376,24 @@ export class SysPythonManager implements EnvironmentManager {
             } else {
                 this.fsPathToEnv.delete(normalizedPwPath);
             }
-            await setSystemEnvForWorkspace(pw.uri.fsPath, environment?.environmentPath.fsPath, options?.explicit ?? true);
+            this.projectSelectionRevisions.set(
+                normalizedPwPath,
+                (this.projectSelectionRevisions.get(normalizedPwPath) ?? 0) + 1,
+            );
+            // An automatic write never overwrites an explicit saved selection, which may be
+            // recorded under an alias path that differs from the resolved environment.
+            let skipPersist = false;
+            if (environment && options?.explicit === false) {
+                const saved = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
+                skipPersist = saved?.explicit ?? false;
+            }
+            if (!skipPersist) {
+                await setSystemEnvForWorkspace(
+                    pw.uri.fsPath,
+                    environment?.environmentPath.fsPath,
+                    options?.explicit ?? true,
+                );
+            }
         }
 
         if (Array.isArray(scope) && scope.every((u) => u instanceof Uri)) {
@@ -397,13 +415,31 @@ export class SysPythonManager implements EnvironmentManager {
                 } else {
                     this.fsPathToEnv.delete(normalizedPath);
                 }
+                this.projectSelectionRevisions.set(
+                    normalizedPath,
+                    (this.projectSelectionRevisions.get(normalizedPath) ?? 0) + 1,
+                );
             });
 
-            await setSystemEnvForWorkspaces(
-                projects.map((p) => p.uri.fsPath),
-                environment?.environmentPath.fsPath,
-                options?.explicit ?? true,
-            );
+            // An automatic write never overwrites an explicit saved selection, which may be
+            // recorded under an alias path that differs from the resolved environment.
+            let writable = projects;
+            if (environment && options?.explicit === false) {
+                writable = [];
+                for (const p of projects) {
+                    const saved = await getSystemEnvSelectionForWorkspace(p.uri.fsPath);
+                    if (!saved?.explicit) {
+                        writable.push(p);
+                    }
+                }
+            }
+            if (writable.length > 0) {
+                await setSystemEnvForWorkspaces(
+                    writable.map((p) => p.uri.fsPath),
+                    environment?.environmentPath.fsPath,
+                    options?.explicit ?? true,
+                );
+            }
 
             projects.forEach((p) => {
                 const b = before.get(p.uri.fsPath);
@@ -562,7 +598,8 @@ export class SysPythonManager implements EnvironmentManager {
         return this.globalEnv;
     }
 
-    private async loadEnvMap() {
+    private async loadEnvMap(selectionRevisions: ReadonlyMap<string, number>) {
+        const isCurrent = (key: string) => this.projectSelectionRevisions.get(key) === selectionRevisions.get(key);
         const previousGlobalEnv = this.globalEnv;
         const previousProjectEnvs = new Map(this.fsPathToEnv);
         this.globalEnv = undefined;
@@ -588,7 +625,7 @@ export class SysPythonManager implements EnvironmentManager {
 
         // Try to find workspace environments
         const projects = this.api.getPythonProjects();
-        const events: DidChangeEnvironmentEventArgs[] = [];
+        const events: (() => void)[] = [];
 
         // Iterate over each project
         for (const project of projects) {
@@ -598,6 +635,9 @@ export class SysPythonManager implements EnvironmentManager {
             // it was explicitly chosen by the user. Otherwise the project falls back
             // to the global interpreter, which automatic selection re-derives.
             const saved = await getSystemEnvSelectionForWorkspace(originalPath);
+            if (!isCurrent(normalizedPath)) {
+                continue;
+            }
             const env = saved?.explicit ? saved.path : undefined;
 
             if (env) {
@@ -618,7 +658,8 @@ export class SysPythonManager implements EnvironmentManager {
             } else if (saved) {
                 // The saved pick was automatic, so it does not pin the selection and the
                 // project falls back to the global interpreter. Drop the stale entry so
-                // the fast startup path does not resurrect it.
+                // the fast startup path does not resurrect it. The revision check above
+                // covers a selection made while the saved entry was being read.
                 await setSystemEnvForWorkspace(originalPath, undefined);
             }
 
@@ -628,11 +669,21 @@ export class SysPythonManager implements EnvironmentManager {
                 previousGlobalEnv;
             const current = this.fsPathToEnv.get(normalizedPath) ?? this.globalEnv;
             if (previous?.envId.id !== current?.envId.id) {
-                events.push({ uri: project.uri, old: previous, new: current });
+                events.push(() => {
+                    if (isCurrent(normalizedPath)) {
+                        this._onDidChangeEnvironment.fire({ uri: project.uri, old: previous, new: current });
+                    }
+                });
             }
         }
 
-        events.forEach((e) => this._onDidChangeEnvironment.fire(e));
+        if (previousGlobalEnv?.envId.id !== this.globalEnv?.envId.id) {
+            events.push(() => {
+                this._onDidChangeEnvironment.fire({ uri: undefined, old: previousGlobalEnv, new: this.globalEnv });
+            });
+        }
+
+        events.forEach((e) => e());
     }
 
     /**

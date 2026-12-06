@@ -453,4 +453,36 @@ suite('getVenvForWorkspace', () => {
         assert.deepStrictEqual(written[workspaceA], { path: venvA, explicit: true });
         assert.deepStrictEqual(written[workspaceB], { path: venvA, explicit: false });
     });
+
+    test('should keep an activated environment explicit when re-saving it as automatic', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const venvPath = path.join(workspacePath, '.venv');
+        const venvPython = path.join(venvPath, 'bin', 'python');
+        process.env.VIRTUAL_ENV = venvPath;
+
+        mockState.get.withArgs(VENV_WORKSPACE_KEY).resolves({});
+
+        await setVenvForWorkspace(workspacePath, venvPython, false);
+
+        assert.deepStrictEqual(mockState.set.firstCall.args[1][workspacePath], {
+            path: venvPython,
+            explicit: true,
+        });
+    });
+
+    test('should not keep an environment explicit when a different environment is activated', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const venvPath = path.join(workspacePath, '.venv');
+        const otherVenvPython = path.join(tmpDir, 'projectB', '.venv', 'bin', 'python');
+        process.env.VIRTUAL_ENV = venvPath;
+
+        mockState.get.withArgs(VENV_WORKSPACE_KEY).resolves({});
+
+        await setVenvForWorkspace(workspacePath, otherVenvPython, false);
+
+        assert.deepStrictEqual(mockState.set.firstCall.args[1][workspacePath], {
+            path: otherVenvPython,
+            explicit: false,
+        });
+    });
 });

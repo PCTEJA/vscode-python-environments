@@ -108,10 +108,94 @@ suite('SysPythonManager saved selections', () => {
         manager.onDidChangeEnvironment((e) => events.push(e));
         await manager.initialize();
 
+        assert.strictEqual(events.length, 2);
+        const projectEvent = events.find((e) => e.uri?.fsPath === projectUri.fsPath);
+        assert.strictEqual(projectEvent?.old?.envId.id, older.envId.id);
+        assert.strictEqual(projectEvent?.new?.envId.id, newer.envId.id);
+        const globalEvent = events.find((e) => e.uri === undefined);
+        assert.strictEqual(globalEvent?.old, undefined);
+        assert.strictEqual(globalEvent?.new?.envId.id, newer.envId.id);
+    });
+
+    test('fires a selection-change event when discovery changes the global interpreter', async () => {
+        const older = makeEnv(path.resolve('python312', 'python.exe'), '3.12.14');
+        const newer = makeEnv(path.resolve('python313', 'python.exe'), '3.13.15');
+        const newest = makeEnv(path.resolve('python314', 'python.exe'), '3.14.8');
+        (sysUtils.refreshPythons as sinon.SinonStub).resolves([older]);
+        (sysCache.getSystemEnvForGlobal as sinon.SinonStub).resolves(undefined);
+        const manager = createManager();
+        await manager.initialize();
+        assert.strictEqual(await manager.get(undefined), older);
+
+        const events: DidChangeEnvironmentEventArgs[] = [];
+        manager.onDidChangeEnvironment((e) => events.push(e));
+        (sysUtils.refreshPythons as sinon.SinonStub).resolves([older, newer, newest]);
+        await manager.refresh(undefined);
+
         assert.strictEqual(events.length, 1);
-        assert.strictEqual(events[0].uri?.fsPath, projectUri.fsPath);
+        assert.strictEqual(events[0].uri, undefined);
         assert.strictEqual(events[0].old?.envId.id, older.envId.id);
-        assert.strictEqual(events[0].new?.envId.id, newer.envId.id);
+        assert.strictEqual(events[0].new?.envId.id, newest.envId.id);
+        assert.strictEqual(await manager.get(undefined), newest);
+
+        await manager.refresh(undefined);
+        assert.strictEqual(events.length, 1, 'an unchanged global selection fires no event');
+    });
+
+    test('does not rewrite a saved explicit pick when re-saving it as automatic', async () => {
+        const manager = createManager();
+        await manager.initialize();
+        const [listed] = await manager.getEnvironments('all');
+        const setWorkspace = sinon.stub(sysCache, 'setSystemEnvForWorkspace').resolves();
+
+        // Startup re-saves the recovered pick, recorded under its launcher path, as automatic.
+        await manager.set(projectUri, listed, undefined, { explicit: false });
+
+        sinon.assert.notCalled(setWorkspace);
+        assert.strictEqual(await manager.get(projectUri), listed);
+    });
+
+    test('does not let a refresh delete an explicit selection made while the refresh was reading', async () => {
+        const older = makeEnv(path.resolve('python312', 'python.exe'), '3.12.14');
+        const newer = makeEnv(path.resolve('python313', 'python.exe'), '3.13.15');
+        (sysUtils.refreshPythons as sinon.SinonStub).resolves([older, newer]);
+        (sysCache.getSystemEnvForGlobal as sinon.SinonStub).resolves(undefined);
+        (sysCache.getSystemEnvForWorkspace as sinon.SinonStub).resolves(older.environmentPath.fsPath);
+        const selectionStub = sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub;
+        selectionStub.resolves({ path: older.environmentPath.fsPath, explicit: false });
+        const setWorkspace = sinon.stub(sysCache, 'setSystemEnvForWorkspace').resolves();
+        const manager = createManager();
+        await manager.initialize();
+        assert.strictEqual(await manager.get(projectUri), newer);
+
+        // Pause the refresh at the saved-selection read.
+        let releaseRead!: () => void;
+        const readGate = new Promise<void>((resolve) => {
+            releaseRead = resolve;
+        });
+        let readReachedResolve!: () => void;
+        const readReached = new Promise<void>((resolve) => {
+            readReachedResolve = resolve;
+        });
+        selectionStub.callsFake(async () => {
+            readReachedResolve();
+            await readGate;
+            return { path: older.environmentPath.fsPath, explicit: false };
+        });
+        const callsBefore = setWorkspace.callCount;
+
+        const refreshing = manager.refresh(undefined);
+        await readReached;
+
+        // The user explicitly selects the older interpreter while the refresh is paused.
+        await manager.set(projectUri, older, undefined, { explicit: true });
+        releaseRead();
+        await refreshing;
+
+        assert.strictEqual(await manager.get(projectUri), older);
+        const refreshWrites = setWorkspace.getCalls().slice(callsBefore);
+        assert.strictEqual(refreshWrites.length, 1, 'only the explicit user selection is written');
+        assert.deepStrictEqual(refreshWrites[0].args, [projectUri.fsPath, older.environmentPath.fsPath, true]);
     });
 
     test('startup re-saving a recovered explicit pick does not downgrade it to automatic', async () => {

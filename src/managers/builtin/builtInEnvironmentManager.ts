@@ -662,7 +662,16 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
             }
 
             const before = this.setProjectSelection(pw.uri.fsPath, environment);
-            await setVenvForWorkspace(pw.uri.fsPath, environment?.environmentPath.fsPath, options?.explicit ?? true);
+            // An automatic write never overwrites an explicit saved selection, which may be
+            // recorded under an alias path that differs from the resolved environment.
+            let skipPersist = false;
+            if (environment && options?.explicit === false) {
+                const saved = await getVenvSelectionForWorkspace(pw.uri.fsPath);
+                skipPersist = saved?.explicit ?? false;
+            }
+            if (!skipPersist) {
+                await setVenvForWorkspace(pw.uri.fsPath, environment?.environmentPath.fsPath, options?.explicit ?? true);
+            }
 
             if (before?.envId.id !== environment?.envId.id) {
                 this._onDidChangeEnvironment.fire({ uri: scope, old: before, new: environment });
@@ -684,11 +693,25 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                 before.set(p.uri.fsPath, this.setProjectSelection(p.uri.fsPath, environment));
             });
 
-            await setVenvForWorkspaces(
-                projects.map((p) => p.uri.fsPath),
-                environment?.environmentPath.fsPath,
-                options?.explicit ?? true,
-            );
+            // An automatic write never overwrites an explicit saved selection, which may be
+            // recorded under an alias path that differs from the resolved environment.
+            let writable = projects;
+            if (environment && options?.explicit === false) {
+                writable = [];
+                for (const p of projects) {
+                    const saved = await getVenvSelectionForWorkspace(p.uri.fsPath);
+                    if (!saved?.explicit) {
+                        writable.push(p);
+                    }
+                }
+            }
+            if (writable.length > 0) {
+                await setVenvForWorkspaces(
+                    writable.map((p) => p.uri.fsPath),
+                    environment?.environmentPath.fsPath,
+                    options?.explicit ?? true,
+                );
+            }
 
             projects.forEach((p) => {
                 const b = before.get(p.uri.fsPath);
@@ -906,14 +929,16 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                     // A discovery replacement also replaces the saved pick, so the fast startup
                     // path does not resurrect the old one. Only write when the saved pick is
                     // still the automatic one this refresh based its decision on, so a
-                    // concurrent explicit choice is never overwritten.
+                    // concurrent explicit choice is never overwritten. The revision check
+                    // covers a selection made while the re-read was in flight.
                     if (saved && !saved.explicit) {
                         const current = await getVenvSelectionForWorkspace(originalPath);
                         if (
                             current &&
                             !current.explicit &&
                             normalizePath(current.path) === normalizePath(saved.path) &&
-                            normalizePath(found.environmentPath.fsPath) !== normalizePath(saved.path)
+                            normalizePath(found.environmentPath.fsPath) !== normalizePath(saved.path) &&
+                            isCurrent(normalizedPath)
                         ) {
                             await setVenvForWorkspace(originalPath, found.environmentPath.fsPath, false);
                         }
