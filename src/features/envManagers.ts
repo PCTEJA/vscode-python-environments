@@ -688,7 +688,7 @@ export class PythonEnvironmentManagers implements EnvironmentManagers {
             if (token && scope && environment && manager.tools?.set) {
                 await manager.tools.set(scope, environment, token);
             } else {
-                await manager.set(scope, environment);
+                await manager.set(scope, environment, { explicit });
             }
             throwIfCancelled(token);
         } catch (error) {
@@ -853,7 +853,7 @@ export class PythonEnvironmentManagers implements EnvironmentManagers {
                         : [];
                 const selections = scope.map((uri) => this.beginPendingSelection(uri, manager));
                 try {
-                    await manager.set(scope, environment);
+                    await manager.set(scope, environment, { explicit });
                 } catch (error) {
                     await this.rollbackInlineScriptProjectRegistrations(inlineRegistrations);
                     throw error;
@@ -922,7 +922,7 @@ export class PythonEnvironmentManagers implements EnvironmentManagers {
             } else if (typeof scope === 'string' && scope === 'global') {
                 const m = this.getEnvironmentManager(undefined);
                 const operation = this.beginSelectionOperation('global');
-                await manager.set(undefined, environment);
+                await manager.set(undefined, environment, { explicit });
                 // Always add settings when persisting, OR when manager differs
                 if (shouldPersistSettings || manager.id !== m?.id) {
                     settings.push({
@@ -981,7 +981,7 @@ export class PythonEnvironmentManagers implements EnvironmentManagers {
                 for (const [manager, uris] of groupedScopes) {
                     const events: DidChangeEnvironmentEventArgs[] = [];
                     const selections = uris.map((uri) => this.beginPendingSelection(uri, manager));
-                    await manager.set(uris);
+                    await manager.set(uris, undefined, { explicit });
                     if (manager.id === INLINE_SCRIPT_MANAGER_ID && shouldPersistSettings) {
                         for (const selection of selections) {
                             if (!selection.project) {
@@ -1029,7 +1029,7 @@ export class PythonEnvironmentManagers implements EnvironmentManagers {
                 const manager = this.getEnvironmentManager(undefined);
                 if (manager) {
                     const operation = this.beginSelectionOperation('global');
-                    await manager.set(undefined);
+                    await manager.set(undefined, undefined, { explicit });
                     const newEnv = await manager.get(undefined);
                     if (this.commitSelectionOperation('global', operation)) {
                         const explicitSelection = this.updateExplicitSelection(

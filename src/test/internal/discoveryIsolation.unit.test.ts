@@ -102,11 +102,13 @@ suite('Agent discovery isolation from public onboarding', () => {
         notify = sinon.stub(commonUtils, 'notifyMissingManagerIfDefault').callsFake(wait);
         sinon.stub(cache, 'getSystemEnvForGlobal').resolves(undefined);
         sinon.stub(cache, 'getSystemEnvForWorkspace').resolves(undefined);
+        sinon.stub(cache, 'getSystemEnvSelectionForWorkspace').resolves(undefined);
         sinon.stub(systemUtils, 'refreshPythons').resolves([]);
         sinon.stub(systemUtils, 'resolveSystemPythonEnvironmentPath').resolves(undefined);
         sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([]);
         sinon.stub(venvUtils, 'getVenvForGlobal').resolves(undefined);
         sinon.stub(venvUtils, 'getVenvForWorkspace').resolves(undefined);
+        sinon.stub(venvUtils, 'getVenvSelectionForWorkspace').resolves(undefined);
         sinon.stub(venvUtils, 'resolveVenvPythonEnvironmentPath').resolves(undefined);
         sinon.stub(condaUtils, 'getConda').rejects(new Error('Conda is not installed'));
         sinon.stub(condaUtils, 'getCondaPathSetting').returns(undefined);

@@ -1,7 +1,7 @@
 import * as path from 'path';
 import * as fs from 'fs-extra';
 import { promises as nativeFs } from 'fs';
-import { EventEmitter, l10n, LogOutputChannel, MarkdownString, ProgressLocation, ThemeIcon, Uri } from 'vscode';
+import { CancellationToken, EventEmitter, l10n, LogOutputChannel, MarkdownString, ProgressLocation, ThemeIcon, Uri } from 'vscode';
 import {
     CreateEnvironmentOptions,
     CreateEnvironmentScope,
@@ -34,6 +34,7 @@ import {
     clearSystemEnvCache,
     getSystemEnvForGlobal,
     getSystemEnvForWorkspace,
+    getSystemEnvSelectionForWorkspace,
     setSystemEnvForGlobal,
     setSystemEnvForWorkspace,
     setSystemEnvForWorkspaces,
@@ -338,7 +339,12 @@ export class SysPythonManager implements EnvironmentManager {
         return this.globalEnv;
     }
 
-    async set(scope: SetEnvironmentScope, environment?: PythonEnvironment): Promise<void> {
+    async set(
+        scope: SetEnvironmentScope,
+        environment?: PythonEnvironment,
+        _token?: CancellationToken,
+        options?: { explicit?: boolean },
+    ): Promise<void> {
         if (scope === undefined) {
             this.globalEnv = environment ?? getDefaultGlobalPython(this.collection);
             if (environment) {
@@ -369,7 +375,7 @@ export class SysPythonManager implements EnvironmentManager {
             } else {
                 this.fsPathToEnv.delete(normalizedPwPath);
             }
-            await setSystemEnvForWorkspace(pw.uri.fsPath, environment?.environmentPath.fsPath);
+            await setSystemEnvForWorkspace(pw.uri.fsPath, environment?.environmentPath.fsPath, options?.explicit ?? true);
         }
 
         if (Array.isArray(scope) && scope.every((u) => u instanceof Uri)) {
@@ -396,6 +402,7 @@ export class SysPythonManager implements EnvironmentManager {
             await setSystemEnvForWorkspaces(
                 projects.map((p) => p.uri.fsPath),
                 environment?.environmentPath.fsPath,
+                options?.explicit ?? true,
             );
 
             projects.forEach((p) => {
@@ -584,7 +591,11 @@ export class SysPythonManager implements EnvironmentManager {
         for (const project of projects) {
             const originalPath = project.uri.fsPath;
             const normalizedPath = normalizePath(originalPath);
-            const env = await getSystemEnvForWorkspace(originalPath);
+            // An automatic pick does not pin the selection: it is only honored when
+            // it was explicitly chosen by the user. Otherwise the project falls back
+            // to the global interpreter, which automatic selection re-derives.
+            const saved = await getSystemEnvSelectionForWorkspace(originalPath);
+            const env = saved?.explicit ? saved.path : undefined;
 
             if (env) {
                 const found = this.findEnvironmentByPath(env);

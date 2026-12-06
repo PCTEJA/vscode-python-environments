@@ -98,10 +98,14 @@ suite('VenvManager - selection during refresh', () => {
                     ]);
                     sandbox.stub(venvUtils, 'getVenvForWorkspace').callsFake(async (scope) => {
                         const value = persisted.get(scope);
+                        return value;
+                    });
+                    sandbox.stub(venvUtils, 'getVenvSelectionForWorkspace').callsFake(async (scope) => {
+                        const value = persisted.get(scope);
                         if (pauseAt === 'persisted selection' && scope === project.uri.fsPath) {
                             await pause();
                         }
-                        return value;
+                        return value ? { path: value, explicit: true } : undefined;
                     });
                     sandbox.stub(venvUtils, 'setVenvForWorkspace').callsFake(async (scope, envPath) => {
                         persisted.set(scope, envPath);

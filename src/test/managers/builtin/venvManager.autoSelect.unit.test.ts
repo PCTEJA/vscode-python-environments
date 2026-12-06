@@ -81,6 +81,7 @@ suite('VenvManager auto-selection for a project', () => {
     setup(() => {
         sinon.stub(windowApis, 'withProgress').callsFake(async (_options, task) => task({} as never, {} as never));
         sinon.stub(venvUtils, 'getVenvForWorkspace').resolves(undefined);
+        sinon.stub(venvUtils, 'getVenvSelectionForWorkspace').resolves(undefined);
         sinon.stub(venvUtils, 'getVenvForGlobal').resolves(undefined);
     });
 
@@ -170,5 +171,90 @@ suite('VenvManager auto-selection for a project', () => {
         await manager.refresh(undefined);
 
         assert.strictEqual(events.length, 0);
+    });
+
+    test('replaces a saved automatic pick with the project\'s own .venv when it appears', async () => {
+        const toolsVenv = makeVenv(venvIn('tools'), '3.13.15');
+        const rootVenv = makeVenv(venvIn(), '3.14.8');
+        (venvUtils.getVenvForWorkspace as sinon.SinonStub).resolves(toolsVenv.environmentPath.fsPath);
+        (venvUtils.getVenvSelectionForWorkspace as sinon.SinonStub).resolves({
+            path: toolsVenv.environmentPath.fsPath,
+            explicit: false,
+        });
+        const find = sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv]);
+        const manager = await createManager();
+        const events: DidChangeEnvironmentEventArgs[] = [];
+        manager.onDidChangeEnvironment((e) => events.push(e));
+
+        assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+
+        find.resolves([toolsVenv, rootVenv]);
+        await manager.refresh(undefined);
+
+        assert.strictEqual((await manager.get(projectUri))?.envId.id, rootVenv.envId.id);
+        assert.strictEqual(events.length, 1);
+        assert.strictEqual(events[0].new?.envId.id, rootVenv.envId.id);
+    });
+
+    test('keeps a saved explicit pick when the project\'s own .venv appears', async () => {
+        const toolsVenv = makeVenv(venvIn('tools'), '3.13.15');
+        const rootVenv = makeVenv(venvIn(), '3.14.8');
+        (venvUtils.getVenvForWorkspace as sinon.SinonStub).resolves(toolsVenv.environmentPath.fsPath);
+        (venvUtils.getVenvSelectionForWorkspace as sinon.SinonStub).resolves({
+            path: toolsVenv.environmentPath.fsPath,
+            explicit: true,
+        });
+        const find = sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv]);
+        const manager = await createManager();
+
+        assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+
+        find.resolves([toolsVenv, rootVenv]);
+        await manager.refresh(undefined);
+
+        assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+    });
+
+    test('keeps a saved automatic pick when discovery finds no project venv', async () => {
+        const toolsVenv = makeVenv(venvIn('tools'), '3.13.15');
+        (venvUtils.getVenvForWorkspace as sinon.SinonStub).resolves(toolsVenv.environmentPath.fsPath);
+        (venvUtils.getVenvSelectionForWorkspace as sinon.SinonStub).resolves({
+            path: toolsVenv.environmentPath.fsPath,
+            explicit: false,
+        });
+        const find = sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv]);
+        const manager = await createManager();
+
+        assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+
+        find.resolves([toolsVenv]);
+        await manager.refresh(undefined);
+
+        assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+    });
+
+    test('persists an automatic selection as non-explicit', async () => {
+        const originalVirtualEnv = process.env.VIRTUAL_ENV;
+        delete process.env.VIRTUAL_ENV;
+        try {
+            const rootVenv = makeVenv(venvIn(), '3.14.8');
+            sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([rootVenv]);
+            const setWorkspace = sinon.stub(venvUtils, 'setVenvForWorkspace').resolves();
+            const manager = await createManager();
+
+            await manager.set(projectUri, rootVenv, undefined, { explicit: false });
+
+            sinon.assert.calledOnceWithExactly(
+                setWorkspace,
+                projectUri.fsPath,
+                rootVenv.environmentPath.fsPath,
+                false,
+            );
+            assert.strictEqual((await manager.get(projectUri))?.envId.id, rootVenv.envId.id);
+        } finally {
+            if (originalVirtualEnv !== undefined) {
+                process.env.VIRTUAL_ENV = originalVirtualEnv;
+            }
+        }
     });
 });

@@ -67,6 +67,10 @@ suite('VenvManager - manual path resolution', () => {
         );
         sandbox.stub(venvUtils, 'getVenvForGlobal').resolves(undefined);
         sandbox.stub(venvUtils, 'getVenvForWorkspace').resolves(previous.environmentPath.fsPath);
+        sandbox.stub(venvUtils, 'getVenvSelectionForWorkspace').resolves({
+            path: previous.environmentPath.fsPath,
+            explicit: true,
+        });
         sandbox.stub(venvUtils, 'setVenvForWorkspace').resolves();
         discover = sandbox.stub(venvUtils, 'findVirtualEnvironments').callsFake(async () => [previous]);
         resolve = sandbox.stub(venvUtils, 'resolveVenvPythonEnvironmentPath').resolves(selected);

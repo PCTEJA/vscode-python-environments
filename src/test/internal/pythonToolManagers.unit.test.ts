@@ -451,9 +451,11 @@ suite('Python tool manager capabilities', () => {
         progress.callsFake(async (_options, task) => task({ report: () => {} }, source.token));
         sinon.stub(cache, 'getSystemEnvForGlobal').resolves(undefined);
         sinon.stub(cache, 'getSystemEnvForWorkspace').resolves(undefined);
+        sinon.stub(cache, 'getSystemEnvSelectionForWorkspace').resolves(undefined);
         sinon.stub(builtinUtils, 'refreshPythons').resolves([]);
         sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([]);
         sinon.stub(venvUtils, 'getVenvForGlobal').resolves(undefined);
+        sinon.stub(venvUtils, 'getVenvSelectionForWorkspace').resolves(undefined);
         const prompt = sinon.stub(pythonInstaller, 'promptInstallPython').throws(new Error('Unexpected onboarding'));
         const installPicker = sinon.stub(pythonInstaller, 'selectAndInstallPython').resolves(undefined);
         const system = new SysPythonManager({} as NativePythonFinder, api, createMockLogOutputChannel());

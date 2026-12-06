@@ -18,12 +18,44 @@ export async function clearSystemEnvCache(): Promise<void> {
     }
 }
 
-export async function getSystemEnvForWorkspace(fsPath: string): Promise<string | undefined> {
+/**
+ * A saved per-workspace system Python pick, recording whether it was explicitly chosen by the user.
+ * Automatic picks are saved too, so the fast startup path can still use them, but they must not
+ * pin the selection: later discovery re-runs automatic selection and replaces them when it finds
+ * a better match. Entries written before this flag existed are plain strings and count as explicit,
+ * so existing user selections keep working.
+ */
+export interface SystemWorkspaceSelection {
+    /** The saved environment path. */
+    path: string;
+    /** Whether the pick was explicitly chosen by the user. */
+    explicit: boolean;
+}
+
+type PersistedSystemWorkspaceSelection = string | { path: string; explicit?: boolean };
+
+function toSystemWorkspaceSelection(
+    entry: PersistedSystemWorkspaceSelection | undefined,
+): SystemWorkspaceSelection | undefined {
+    if (typeof entry === 'string') {
+        return entry ? { path: entry, explicit: true } : undefined;
+    }
+    if (entry && typeof entry.path === 'string' && entry.path) {
+        return { path: entry.path, explicit: entry.explicit ?? true };
+    }
+    return undefined;
+}
+
+export async function getSystemEnvSelectionForWorkspace(
+    fsPath: string,
+): Promise<SystemWorkspaceSelection | undefined> {
     const state = await getWorkspacePersistentState();
-    const data: { [key: string]: string } | undefined = await state.get(SYSTEM_WORKSPACE_KEY);
+    const data: { [key: string]: PersistedSystemWorkspaceSelection } | undefined = await state.get(
+        SYSTEM_WORKSPACE_KEY,
+    );
     if (data) {
         try {
-            return data[fsPath];
+            return toSystemWorkspaceSelection(data[fsPath]);
         } catch {
             return undefined;
         }
@@ -31,23 +63,35 @@ export async function getSystemEnvForWorkspace(fsPath: string): Promise<string |
     return undefined;
 }
 
-export async function setSystemEnvForWorkspace(fsPath: string, envPath: string | undefined): Promise<void> {
+export async function getSystemEnvForWorkspace(fsPath: string): Promise<string | undefined> {
+    return (await getSystemEnvSelectionForWorkspace(fsPath))?.path;
+}
+
+export async function setSystemEnvForWorkspace(
+    fsPath: string,
+    envPath: string | undefined,
+    explicit = true,
+): Promise<void> {
     const state = await getWorkspacePersistentState();
-    const data: { [key: string]: string } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
+    const data: { [key: string]: PersistedSystemWorkspaceSelection } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
     if (envPath) {
-        data[fsPath] = envPath;
+        data[fsPath] = { path: envPath, explicit };
     } else {
         delete data[fsPath];
     }
     await state.set(SYSTEM_WORKSPACE_KEY, data);
 }
 
-export async function setSystemEnvForWorkspaces(fsPath: string[], envPath: string | undefined): Promise<void> {
+export async function setSystemEnvForWorkspaces(
+    fsPath: string[],
+    envPath: string | undefined,
+    explicit = true,
+): Promise<void> {
     const state = await getWorkspacePersistentState();
-    const data: { [key: string]: string } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
+    const data: { [key: string]: PersistedSystemWorkspaceSelection } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
     fsPath.forEach((s) => {
         if (envPath) {
-            data[s] = envPath;
+            data[s] = { path: envPath, explicit };
         } else {
             delete data[s];
         }

@@ -66,6 +66,7 @@ import {
     getGlobalVenvLocation,
     getVenvForGlobal,
     getVenvForWorkspace,
+    getVenvSelectionForWorkspace,
     quickCreateVenv,
     removeVenv,
     resolveVenvPythonEnvironmentPath,
@@ -626,7 +627,12 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
         return env ?? this.globalEnv;
     }
 
-    async set(scope: SetEnvironmentScope, environment?: PythonEnvironment, token?: CancellationToken): Promise<void> {
+    async set(
+        scope: SetEnvironmentScope,
+        environment?: PythonEnvironment,
+        token?: CancellationToken,
+        options?: { explicit?: boolean },
+    ): Promise<void> {
         throwIfCancelled(token);
         if (scope === undefined) {
             const before = this.globalEnv;
@@ -656,7 +662,7 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
             }
 
             const before = this.setProjectSelection(pw.uri.fsPath, environment);
-            await setVenvForWorkspace(pw.uri.fsPath, environment?.environmentPath.fsPath);
+            await setVenvForWorkspace(pw.uri.fsPath, environment?.environmentPath.fsPath, options?.explicit ?? true);
 
             if (before?.envId.id !== environment?.envId.id) {
                 this._onDidChangeEnvironment.fire({ uri: scope, old: before, new: environment });
@@ -681,6 +687,7 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
             await setVenvForWorkspaces(
                 projects.map((p) => p.uri.fsPath),
                 environment?.environmentPath.fsPath,
+                options?.explicit ?? true,
             );
 
             projects.forEach((p) => {
@@ -837,10 +844,24 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
         for (const project of projects) {
             const originalPath = project.uri.fsPath;
             const normalizedPath = normalizePath(originalPath);
-            const env = await getVenvForWorkspace(originalPath);
+            const saved = await getVenvSelectionForWorkspace(originalPath);
             if (!isCurrent(normalizedPath)) {
                 continue;
             }
+            // Prefer the project's own environment (e.g. `<project>/.venv`) over one nested in a
+            // subfolder (e.g. `<project>/tools/.venv`), even when the nested one has a newer Python.
+            // Broken environments are not preferred, matching their last place in the sort order.
+            const projectEnvs = sorted.filter((e) => {
+                const t = this.api.getPythonProject(e.environmentPath)?.uri.fsPath;
+                return t && normalizePath(t) === normalizedPath;
+            });
+            const discovered =
+                projectEnvs.find((e) => !e.error && normalizePath(path.dirname(e.sysPrefix)) === normalizedPath) ??
+                projectEnvs[0];
+            // An automatic pick does not pin the selection: when discovery finds a project
+            // environment, use it instead. An explicit pick, or an automatic pick with no
+            // discovered environment, keeps the saved path.
+            const env = saved?.explicit || !discovered ? saved?.path : undefined;
             if (env) {
                 // from env path find PythonEnvironment object in the collection.
                 let foundEnv = this.findEnvironmentByPath(env, sorted) ?? this.findEnvironmentByPath(env, globals);
@@ -879,17 +900,7 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                 }
             } else {
                 // Search through all known environments (e) and check if any are associated with the current project path. If so, add that environment and path in the map.
-                const projectEnvs = sorted.filter((e) => {
-                    const t = this.api.getPythonProject(e.environmentPath)?.uri.fsPath;
-                    return t && normalizePath(t) === normalizedPath;
-                });
-                // Prefer the project's own environment (e.g. `<project>/.venv`) over one nested in a
-                // subfolder (e.g. `<project>/tools/.venv`), even when the nested one has a newer Python.
-                // Broken environments are not preferred, matching their last place in the sort order.
-                const found =
-                    projectEnvs.find(
-                        (e) => !e.error && normalizePath(path.dirname(e.sysPrefix)) === normalizedPath,
-                    ) ?? projectEnvs[0];
+                const found = discovered;
                 if (found) {
                     this.fsPathToEnv.set(normalizedPath, found);
                     // A venv created in the project after the last refresh replaces the global fallback

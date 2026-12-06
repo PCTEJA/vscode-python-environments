@@ -83,6 +83,11 @@ suite('VenvManager - project selection recovery', () => {
                     const index = projects.findIndex((project) => project.uri.fsPath === fsPath);
                     return environments[index]?.environmentPath.fsPath;
                 });
+                sandbox.stub(venvUtils, 'getVenvSelectionForWorkspace').callsFake(async (fsPath) => {
+                    const index = projects.findIndex((project) => project.uri.fsPath === fsPath);
+                    const envPath = environments[index]?.environmentPath.fsPath;
+                    return envPath ? { path: envPath, explicit: true } : undefined;
+                });
                 const resolve = sandbox
                     .stub(venvUtils, 'resolveVenvPythonEnvironmentPath')
                     .callsFake(async (fsPath) => environments.find((env) => env.environmentPath.fsPath === fsPath));

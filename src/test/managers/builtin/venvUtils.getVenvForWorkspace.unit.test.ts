@@ -4,7 +4,12 @@ import * as os from 'os';
 import * as path from 'path';
 import * as sinon from 'sinon';
 import * as persistentState from '../../../common/persistentState';
-import { getVenvForWorkspace, VENV_WORKSPACE_KEY } from '../../../managers/builtin/venvUtils';
+import {
+    getVenvForWorkspace,
+    getVenvSelectionForWorkspace,
+    setVenvForWorkspace,
+    VENV_WORKSPACE_KEY,
+} from '../../../managers/builtin/venvUtils';
 
 /**
  * Helper that replicates the VIRTUAL_ENV subpath check from getVenvForWorkspace
@@ -289,5 +294,111 @@ suite('getVenvForWorkspace', () => {
 
         const result = await getVenvForWorkspace(projectA);
         assert.strictEqual(result, undefined, 'Should NOT match sibling path with shared prefix');
+    });
+
+    test('should report a saved automatic selection as non-explicit', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const venvPath = path.join(workspacePath, '.venv');
+        await fse.ensureDir(venvPath);
+
+        mockState.get.withArgs(VENV_WORKSPACE_KEY).resolves({
+            [workspacePath]: { path: venvPath, explicit: false },
+        });
+
+        assert.deepStrictEqual(await getVenvSelectionForWorkspace(workspacePath), {
+            path: venvPath,
+            explicit: false,
+        });
+        assert.strictEqual(await getVenvForWorkspace(workspacePath), venvPath);
+    });
+
+    test('should report a saved explicit selection as explicit', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const venvPath = path.join(workspacePath, '.venv');
+        await fse.ensureDir(venvPath);
+
+        mockState.get.withArgs(VENV_WORKSPACE_KEY).resolves({
+            [workspacePath]: { path: venvPath, explicit: true },
+        });
+
+        assert.deepStrictEqual(await getVenvSelectionForWorkspace(workspacePath), {
+            path: venvPath,
+            explicit: true,
+        });
+    });
+
+    test('should treat a legacy string entry as explicit', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const venvPath = path.join(workspacePath, '.venv');
+        await fse.ensureDir(venvPath);
+
+        mockState.get.withArgs(VENV_WORKSPACE_KEY).resolves({ [workspacePath]: venvPath });
+
+        assert.deepStrictEqual(await getVenvSelectionForWorkspace(workspacePath), {
+            path: venvPath,
+            explicit: true,
+        });
+    });
+
+    test('should treat an entry without the flag as explicit', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const venvPath = path.join(workspacePath, '.venv');
+        await fse.ensureDir(venvPath);
+
+        mockState.get.withArgs(VENV_WORKSPACE_KEY).resolves({ [workspacePath]: { path: venvPath } });
+
+        assert.deepStrictEqual(await getVenvSelectionForWorkspace(workspacePath), {
+            path: venvPath,
+            explicit: true,
+        });
+    });
+
+    test('should report VIRTUAL_ENV as an explicit selection', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const virtualEnvPath = path.join(workspacePath, '.venv');
+        await fse.ensureDir(virtualEnvPath);
+        process.env.VIRTUAL_ENV = virtualEnvPath;
+
+        mockState.get.withArgs(VENV_WORKSPACE_KEY).resolves(undefined);
+
+        assert.deepStrictEqual(await getVenvSelectionForWorkspace(workspacePath), {
+            path: virtualEnvPath,
+            explicit: true,
+        });
+    });
+
+    test('should persist the explicit flag when saving', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const venvPath = path.join(workspacePath, '.venv');
+
+        await setVenvForWorkspace(workspacePath, venvPath, false);
+
+        assert.ok(mockState.set.calledOnce, 'Should write the selection once');
+        const setArgs = mockState.set.firstCall.args;
+        assert.strictEqual(setArgs[0], VENV_WORKSPACE_KEY, 'Should update the correct key');
+        assert.deepStrictEqual(setArgs[1][workspacePath], { path: venvPath, explicit: false });
+    });
+
+    test('should default to explicit when saving without the flag', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const venvPath = path.join(workspacePath, '.venv');
+
+        await setVenvForWorkspace(workspacePath, venvPath);
+
+        assert.deepStrictEqual(mockState.set.firstCall.args[1][workspacePath], {
+            path: venvPath,
+            explicit: true,
+        });
+    });
+
+    test('should clear the saved selection', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const venvPath = path.join(workspacePath, '.venv');
+
+        mockState.get.withArgs(VENV_WORKSPACE_KEY).resolves({ [workspacePath]: { path: venvPath, explicit: false } });
+
+        await setVenvForWorkspace(workspacePath, undefined);
+
+        assert.strictEqual(mockState.set.firstCall.args[1][workspacePath], undefined);
     });
 });

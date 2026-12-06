@@ -262,7 +262,7 @@ suite('PythonEnvironmentManagers getLastKnownEnvironment', () => {
 
         await envManagers.setEnvironments([first, second], undefined, false);
 
-        sinon.assert.calledOnceWithExactly(managerSet, [first, second], undefined);
+        sinon.assert.calledOnceWithExactly(managerSet, [first, second], undefined, undefined, { explicit: false });
     });
 
     test('does not let an older same-manager refresh overwrite a newer selection', async () => {
@@ -787,7 +787,7 @@ suite('PythonEnvironmentManagers getLastKnownEnvironment', () => {
 
         await envManagers.setEnvironment(script, undefined, false);
 
-        sinon.assert.calledOnceWithExactly(selectedSet, script, undefined);
+        sinon.assert.calledOnceWithExactly(selectedSet, script, undefined, undefined, { explicit: false });
         sinon.assert.calledOnceWithExactly(inlineGet, script);
         assert.strictEqual(envManagers.getEnvironmentManager(script)?.id, inlineId);
         assert.strictEqual(envManagers.getLastKnownEnvironment(script), inlineEnvironment);

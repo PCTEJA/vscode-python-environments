@@ -83,7 +83,7 @@ suite('PythonEnvironmentManagers - getEnvironment', () => {
         managerId: string,
         getStub: sinon.SinonStub,
         getVersion?: sinon.SinonStub,
-    ): void {
+    ): any {
         const fakeManager = {
             name: managerId.split(':')[1],
             displayName: managerId,
@@ -98,6 +98,7 @@ suite('PythonEnvironmentManagers - getEnvironment', () => {
             onDidChangeEnvironment: sandbox.stub().returns({ dispose: () => {} }),
         };
         envManagers.registerEnvironmentManager(fakeManager as any, { extensionId: 'ms-python.python' });
+        return fakeManager;
     }
 
     test('should NOT update cache when manager.get() returns a different env than what was set', async () => {
@@ -239,6 +240,24 @@ suite('PythonEnvironmentManagers - getEnvironment', () => {
             0,
             'getEnvironment must not fire change events, preserving the initial selection',
         );
+    });
+
+    test('setEnvironment forwards explicit=false for auto-discovered environments', async () => {
+        const getStub = sandbox.stub().resolves(env314);
+        const fake = registerFakeManager(SYSTEM_MANAGER_ID, getStub);
+
+        await envManagers.setEnvironment(undefined, env311, false);
+
+        sinon.assert.calledOnceWithExactly(fake.set, undefined, env311, undefined, { explicit: false });
+    });
+
+    test('setEnvironment forwards explicit=true for user selections', async () => {
+        const getStub = sandbox.stub().resolves(env314);
+        const fake = registerFakeManager(SYSTEM_MANAGER_ID, getStub);
+
+        await envManagers.setEnvironment(undefined, env311, false, { explicit: true });
+
+        sinon.assert.calledOnceWithExactly(fake.set, undefined, env311, undefined, { explicit: true });
     });
 });
 

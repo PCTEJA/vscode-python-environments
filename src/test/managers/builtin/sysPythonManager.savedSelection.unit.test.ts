@@ -20,13 +20,13 @@ suite('SysPythonManager saved selections', () => {
     // A saved path that is an alias of the discovered interpreter, like uv's ~/.local/bin launcher.
     const launcher = path.resolve('home', '.local', 'bin', 'python.exe');
 
-    function makeEnv(executable: string): PythonEnvironment {
+    function makeEnv(executable: string, version = '3.13.15'): PythonEnvironment {
         return {
             envId: { id: `system:${executable}`, managerId: SYSTEM_MANAGER_ID },
             name: 'Python 3.13.15 (uv)',
             displayName: 'Python 3.13.15 (uv)',
             displayPath: executable,
-            version: '3.13.15',
+            version,
             environmentPath: Uri.file(executable),
             sysPrefix: path.dirname(executable),
             execInfo: { run: { executable } },
@@ -48,6 +48,7 @@ suite('SysPythonManager saved selections', () => {
         sinon.stub(sysUtils, 'refreshPythons').resolves([makeEnv(interpreter)]);
         sinon.stub(sysCache, 'getSystemEnvForGlobal').resolves(launcher);
         sinon.stub(sysCache, 'getSystemEnvForWorkspace').resolves(launcher);
+        sinon.stub(sysCache, 'getSystemEnvSelectionForWorkspace').resolves({ path: launcher, explicit: true });
         // The saved launcher resolves to the interpreter that discovery already listed.
         sinon.stub(sysUtils, 'resolveSystemPythonEnvironmentPath').callsFake(async () => makeEnv(interpreter));
     });
@@ -64,6 +65,40 @@ suite('SysPythonManager saved selections', () => {
         assert.strictEqual(envs.length, 1);
         assert.strictEqual(await manager.get(undefined), envs[0]);
         assert.strictEqual(await manager.get(projectUri), envs[0]);
+    });
+
+    test('ignores a saved automatic pick and falls back to the global interpreter', async () => {
+        const older = makeEnv(path.resolve('python312', 'python.exe'), '3.12.14');
+        const newer = makeEnv(path.resolve('python313', 'python.exe'), '3.13.15');
+        (sysUtils.refreshPythons as sinon.SinonStub).resolves([older, newer]);
+        (sysCache.getSystemEnvForGlobal as sinon.SinonStub).resolves(undefined);
+        (sysCache.getSystemEnvForWorkspace as sinon.SinonStub).resolves(older.environmentPath.fsPath);
+        (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).resolves({
+            path: older.environmentPath.fsPath,
+            explicit: false,
+        });
+        const manager = createManager();
+        await manager.initialize();
+
+        assert.strictEqual(await manager.get(undefined), newer);
+        assert.strictEqual(await manager.get(projectUri), newer);
+    });
+
+    test('keeps a saved explicit pick over the global interpreter', async () => {
+        const older = makeEnv(path.resolve('python312', 'python.exe'), '3.12.14');
+        const newer = makeEnv(path.resolve('python313', 'python.exe'), '3.13.15');
+        (sysUtils.refreshPythons as sinon.SinonStub).resolves([older, newer]);
+        (sysCache.getSystemEnvForGlobal as sinon.SinonStub).resolves(undefined);
+        (sysCache.getSystemEnvForWorkspace as sinon.SinonStub).resolves(older.environmentPath.fsPath);
+        (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).resolves({
+            path: older.environmentPath.fsPath,
+            explicit: true,
+        });
+        const manager = createManager();
+        await manager.initialize();
+
+        assert.strictEqual(await manager.get(undefined), newer);
+        assert.strictEqual(await manager.get(projectUri), older);
     });
 
     test('installing an already-installed version reuses the listed interpreter', async () => {

@@ -157,53 +157,101 @@ export async function clearVenvCache(backends: EnvironmentLifecycleBackends = de
     await state.clear(keys);
 }
 
-export async function getVenvForWorkspace(fsPath: string): Promise<string | undefined> {
+/**
+ * A saved per-workspace environment pick, recording whether it was explicitly chosen by the user.
+ * Automatic picks are saved too, so the fast startup path can still use them, but they must not
+ * pin the selection: later discovery re-runs automatic selection and replaces them when it finds
+ * a better match. Entries written before this flag existed are plain strings and count as explicit,
+ * so existing user selections keep working.
+ */
+export interface VenvWorkspaceSelection {
+    /** The saved environment path. */
+    path: string;
+    /** Whether the pick was explicitly chosen by the user. */
+    explicit: boolean;
+}
+
+type PersistedVenvWorkspaceSelection = string | { path: string; explicit?: boolean };
+
+function toVenvWorkspaceSelection(
+    entry: PersistedVenvWorkspaceSelection | undefined,
+): VenvWorkspaceSelection | undefined {
+    if (typeof entry === 'string') {
+        return entry ? { path: entry, explicit: true } : undefined;
+    }
+    if (entry && typeof entry.path === 'string' && entry.path) {
+        return { path: entry.path, explicit: entry.explicit ?? true };
+    }
+    return undefined;
+}
+
+async function readPersistedVenvSelection(fsPath: string): Promise<VenvWorkspaceSelection | undefined> {
+    const state = await getWorkspacePersistentState();
+    const data: { [key: string]: PersistedVenvWorkspaceSelection } | undefined = await state.get(
+        VENV_WORKSPACE_KEY,
+    );
+    const selection = toVenvWorkspaceSelection(data?.[fsPath]);
+    if (selection && !(await fsapi.pathExists(selection.path))) {
+        await setVenvForWorkspace(fsPath, undefined);
+        return undefined;
+    }
+    return selection;
+}
+
+export async function getVenvSelectionForWorkspace(fsPath: string): Promise<VenvWorkspaceSelection | undefined> {
     // Check persisted user selection first — this should always take priority
     // over process.env.VIRTUAL_ENV so that explicit selections survive reload.
     try {
-        const state = await getWorkspacePersistentState();
-        const data: { [key: string]: string } | undefined = await state.get(VENV_WORKSPACE_KEY);
-        if (data) {
-            const envPath = data[fsPath];
-            if (envPath && (await fsapi.pathExists(envPath))) {
-                return envPath;
-            }
-            if (envPath) {
-                await setVenvForWorkspace(fsPath, undefined);
-            }
+        const selection = await readPersistedVenvSelection(fsPath);
+        if (selection) {
+            return selection;
         }
     } catch {
         // fall through to VIRTUAL_ENV check
     }
 
     // Fall back to VIRTUAL_ENV only if it points to a path inside this workspace.
+    // An activated environment is an explicit user choice, so it pins the selection.
     if (process.env.VIRTUAL_ENV) {
         const rel = path.relative(fsPath, process.env.VIRTUAL_ENV);
         if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
-            return process.env.VIRTUAL_ENV;
+            return { path: process.env.VIRTUAL_ENV, explicit: true };
         }
     }
 
     return undefined;
 }
 
-export async function setVenvForWorkspace(fsPath: string, envPath: string | undefined): Promise<void> {
+export async function getVenvForWorkspace(fsPath: string): Promise<string | undefined> {
+    const selection = await getVenvSelectionForWorkspace(fsPath);
+    return selection?.path;
+}
+
+export async function setVenvForWorkspace(
+    fsPath: string,
+    envPath: string | undefined,
+    explicit = true,
+): Promise<void> {
     const state = await getWorkspacePersistentState();
-    const data: { [key: string]: string } = (await state.get(VENV_WORKSPACE_KEY)) ?? {};
+    const data: { [key: string]: PersistedVenvWorkspaceSelection } = (await state.get(VENV_WORKSPACE_KEY)) ?? {};
     if (envPath) {
-        data[fsPath] = envPath;
+        data[fsPath] = { path: envPath, explicit };
     } else {
         delete data[fsPath];
     }
     await state.set(VENV_WORKSPACE_KEY, data);
 }
 
-export async function setVenvForWorkspaces(fsPaths: string[], envPath: string | undefined): Promise<void> {
+export async function setVenvForWorkspaces(
+    fsPaths: string[],
+    envPath: string | undefined,
+    explicit = true,
+): Promise<void> {
     const state = await getWorkspacePersistentState();
-    const data: { [key: string]: string } = (await state.get(VENV_WORKSPACE_KEY)) ?? {};
+    const data: { [key: string]: PersistedVenvWorkspaceSelection } = (await state.get(VENV_WORKSPACE_KEY)) ?? {};
     fsPaths.forEach((s) => {
         if (envPath) {
-            data[s] = envPath;
+            data[s] = { path: envPath, explicit };
         } else {
             delete data[s];
         }

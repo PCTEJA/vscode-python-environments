@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 import type { Pep440Version } from '@renovatebot/pep440';
-import { CancellationError, Disposable, Event, LogOutputChannel, MarkdownString, RelativePattern } from 'vscode';
+import { CancellationError, CancellationToken, Disposable, Event, LogOutputChannel, MarkdownString, RelativePattern } from 'vscode';
 import { PackageVersionLookupNotSupportedError } from '../../publicErrors';
 import {
     resolveEnvironmentManagerCapability,
@@ -53,6 +53,21 @@ import type {
  * supported" fallbacks, and a stable internal `id`, without changing the public contracts
  * defined in `../../types`.
  */
+
+/**
+ * The internal set() contract for managers that record whether a persisted selection was
+ * explicitly chosen by the user. The public EnvironmentManager contract (types.ts) does not
+ * include the hint; managers that do not accept it ignore the extra argument. The token
+ * position is kept so tool-driven calls keep passing their cancellation token.
+ */
+interface ExplicitSetManager extends EnvironmentManager {
+    set(
+        scope: SetEnvironmentScope,
+        environment?: PythonEnvironment,
+        token?: CancellationToken,
+        options?: { explicit?: boolean },
+    ): Promise<void>;
+}
 
 export class InternalEnvironmentManager implements EnvironmentManager {
     private _version?: Promise<Pep440Version | undefined>;
@@ -195,8 +210,12 @@ export class InternalEnvironmentManager implements EnvironmentManager {
             : new Disposable(() => {});
     }
 
-    set(scope: SetEnvironmentScope, environment?: PythonEnvironment): Promise<void> {
-        return this.manager.set(scope, environment);
+    set(
+        scope: SetEnvironmentScope,
+        environment?: PythonEnvironment,
+        options?: { explicit?: boolean },
+    ): Promise<void> {
+        return (this.manager as ExplicitSetManager).set(scope, environment, undefined, options);
     }
     get(scope: GetEnvironmentScope): Promise<PythonEnvironment | undefined> {
         return this.manager.get(scope);

@@ -35,6 +35,7 @@ suite('System Python PyManager integration', () => {
     let setGlobal: sinon.SinonStub;
     let getProjects: sinon.SinonStub;
     let workspaceSelection: sinon.SinonStub;
+    let workspaceSelectionExplicit: sinon.SinonStub;
     let globalSelection: sinon.SinonStub;
     let cancellation: CancellationTokenSource;
 
@@ -85,6 +86,7 @@ suite('System Python PyManager integration', () => {
         showError = sandbox.stub(windowApis, 'showErrorMessage').resolves(undefined);
         globalSelection = sandbox.stub(cache, 'getSystemEnvForGlobal').resolves(undefined);
         workspaceSelection = sandbox.stub(cache, 'getSystemEnvForWorkspace').resolves(undefined);
+        workspaceSelectionExplicit = sandbox.stub(cache, 'getSystemEnvSelectionForWorkspace').resolves(undefined);
         setGlobal = sandbox.stub(cache, 'setSystemEnvForGlobal').resolves();
         let nextId = 0;
         getProjects = sandbox.stub().returns([]);
@@ -353,6 +355,7 @@ suite('System Python PyManager integration', () => {
         const project = { name: 'workspace', uri: Uri.file(path.join(root, 'workspace')) };
         getProjects.returns([project]);
         workspaceSelection.resolves(managed.executable);
+        workspaceSelectionExplicit.resolves({ path: managed.executable, explicit: true });
         const writeWorkspace = sandbox.stub(cache, 'setSystemEnvForWorkspace').resolves();
         nativeRefresh.resolves([]);
         detect.resolves({ kind: 'available', executable: path.join(root, 'pymanager.exe') });
