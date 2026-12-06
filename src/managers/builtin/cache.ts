@@ -1,6 +1,7 @@
 import { ENVS_EXTENSION_ID } from '../../common/constants';
 import { traceError } from '../../common/logging';
 import { getGlobalPersistentState, getWorkspacePersistentState } from '../../common/persistentState';
+import { normalizePath } from '../../common/utils/pathUtils';
 
 export const SYSTEM_WORKSPACE_KEY = `${ENVS_EXTENSION_ID}:system:WORKSPACE_SELECTED`;
 export const SYSTEM_GLOBAL_KEY = `${ENVS_EXTENSION_ID}:system:GLOBAL_SELECTED`;
@@ -75,6 +76,14 @@ export async function setSystemEnvForWorkspace(
     const state = await getWorkspacePersistentState();
     const data: { [key: string]: PersistedSystemWorkspaceSelection } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
     if (envPath) {
+        // Never downgrade a saved explicit selection: startup re-saves the environment it
+        // recovered from the manager, and that environment may be an explicit user choice.
+        if (!explicit) {
+            const saved = toSystemWorkspaceSelection(data[fsPath]);
+            if (saved?.explicit && normalizePath(saved.path) === normalizePath(envPath)) {
+                explicit = true;
+            }
+        }
         data[fsPath] = { path: envPath, explicit };
     } else {
         delete data[fsPath];
@@ -91,7 +100,14 @@ export async function setSystemEnvForWorkspaces(
     const data: { [key: string]: PersistedSystemWorkspaceSelection } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
     fsPath.forEach((s) => {
         if (envPath) {
-            data[s] = { path: envPath, explicit };
+            let flag = explicit;
+            if (!flag) {
+                const saved = toSystemWorkspaceSelection(data[s]);
+                if (saved?.explicit && normalizePath(saved.path) === normalizePath(envPath)) {
+                    flag = true;
+                }
+            }
+            data[s] = { path: envPath, explicit: flag };
         } else {
             delete data[s];
         }

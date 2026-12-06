@@ -903,6 +903,21 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                 const found = discovered;
                 if (found) {
                     this.fsPathToEnv.set(normalizedPath, found);
+                    // A discovery replacement also replaces the saved pick, so the fast startup
+                    // path does not resurrect the old one. Only write when the saved pick is
+                    // still the automatic one this refresh based its decision on, so a
+                    // concurrent explicit choice is never overwritten.
+                    if (saved && !saved.explicit) {
+                        const current = await getVenvSelectionForWorkspace(originalPath);
+                        if (
+                            current &&
+                            !current.explicit &&
+                            normalizePath(current.path) === normalizePath(saved.path) &&
+                            normalizePath(found.environmentPath.fsPath) !== normalizePath(saved.path)
+                        ) {
+                            await setVenvForWorkspace(originalPath, found.environmentPath.fsPath, false);
+                        }
+                    }
                     // A venv created in the project after the last refresh replaces the global fallback
                     // that get() returned so far, so consumers have to be notified.
                     const previousEnv = previousProjectEnvs.get(normalizedPath) ?? previousGlobalEnv;

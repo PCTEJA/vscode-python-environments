@@ -8,6 +8,7 @@ import {
     getVenvForWorkspace,
     getVenvSelectionForWorkspace,
     setVenvForWorkspace,
+    setVenvForWorkspaces,
     VENV_WORKSPACE_KEY,
 } from '../../../managers/builtin/venvUtils';
 
@@ -400,5 +401,56 @@ suite('getVenvForWorkspace', () => {
         await setVenvForWorkspace(workspacePath, undefined);
 
         assert.strictEqual(mockState.set.firstCall.args[1][workspacePath], undefined);
+    });
+
+    test('should not downgrade a saved explicit selection when re-saving the same path as automatic', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const venvPath = path.join(workspacePath, '.venv');
+
+        mockState.get
+            .withArgs(VENV_WORKSPACE_KEY)
+            .resolves({ [workspacePath]: { path: venvPath, explicit: true } });
+
+        await setVenvForWorkspace(workspacePath, venvPath, false);
+
+        assert.deepStrictEqual(mockState.set.firstCall.args[1][workspacePath], {
+            path: venvPath,
+            explicit: true,
+        });
+    });
+
+    test('should record a different path as automatic when re-saving as automatic', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const oldVenvPath = path.join(workspacePath, '.venv-old');
+        const venvPath = path.join(workspacePath, '.venv');
+
+        mockState.get
+            .withArgs(VENV_WORKSPACE_KEY)
+            .resolves({ [workspacePath]: { path: oldVenvPath, explicit: true } });
+
+        await setVenvForWorkspace(workspacePath, venvPath, false);
+
+        assert.deepStrictEqual(mockState.set.firstCall.args[1][workspacePath], {
+            path: venvPath,
+            explicit: false,
+        });
+    });
+
+    test('should keep explicit selections explicit when re-saving several workspaces as automatic', async () => {
+        const workspaceA = path.join(tmpDir, 'projectA');
+        const workspaceB = path.join(tmpDir, 'projectB');
+        const venvA = path.join(workspaceA, '.venv');
+        const venvB = path.join(workspaceB, '.venv');
+
+        mockState.get.withArgs(VENV_WORKSPACE_KEY).resolves({
+            [workspaceA]: { path: venvA, explicit: true },
+            [workspaceB]: { path: venvB, explicit: true },
+        });
+
+        await setVenvForWorkspaces([workspaceA, workspaceB], venvA, false);
+
+        const written = mockState.set.firstCall.args[1];
+        assert.deepStrictEqual(written[workspaceA], { path: venvA, explicit: true });
+        assert.deepStrictEqual(written[workspaceB], { path: venvA, explicit: false });
     });
 });

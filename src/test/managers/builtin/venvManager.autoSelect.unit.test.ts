@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from 'assert';
+import * as fse from 'fs-extra';
 import * as path from 'path';
 import * as sinon from 'sinon';
 import { LogOutputChannel, Uri } from 'vscode';
@@ -13,6 +14,7 @@ import {
     PythonProject,
 } from '../../../api';
 import { SYSTEM_MANAGER_ID, VENV_MANAGER_ID } from '../../../common/constants';
+import * as persistentState from '../../../common/persistentState';
 import { normalizePath } from '../../../common/utils/pathUtils';
 import * as windowApis from '../../../common/window.apis';
 import { BuiltInEnvironmentManager } from '../../../managers/builtin/builtInEnvironmentManager';
@@ -21,6 +23,10 @@ import { VenvEnvironmentManager } from '../../../managers/builtin/venvEnvironmen
 import * as venvUtils from '../../../managers/builtin/venvUtils';
 import { NativePythonFinder } from '../../../managers/common/nativePythonFinder';
 import { createMockPythonEnvironment } from '../../mocks/pythonEnvironment';
+
+// Captured before setup() stubs them, so tests can delegate back to the real storage functions.
+const realGetVenvSelectionForWorkspace = venvUtils.getVenvSelectionForWorkspace;
+const realGetVenvForWorkspace = venvUtils.getVenvForWorkspace;
 
 suite('VenvManager auto-selection for a project', () => {
     const projectUri = Uri.file(path.resolve('workspace', 'project'));
@@ -182,6 +188,7 @@ suite('VenvManager auto-selection for a project', () => {
             explicit: false,
         });
         const find = sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv]);
+        const setWorkspace = sinon.stub(venvUtils, 'setVenvForWorkspace').resolves();
         const manager = await createManager();
         const events: DidChangeEnvironmentEventArgs[] = [];
         manager.onDidChangeEnvironment((e) => events.push(e));
@@ -194,6 +201,13 @@ suite('VenvManager auto-selection for a project', () => {
         assert.strictEqual((await manager.get(projectUri))?.envId.id, rootVenv.envId.id);
         assert.strictEqual(events.length, 1);
         assert.strictEqual(events[0].new?.envId.id, rootVenv.envId.id);
+        // The replacement is persisted, so the fast startup path does not resurrect the old pick.
+        sinon.assert.calledWith(
+            setWorkspace,
+            projectUri.fsPath,
+            rootVenv.environmentPath.fsPath,
+            false,
+        );
     });
 
     test('keeps a saved explicit pick when the project\'s own .venv appears', async () => {
@@ -231,6 +245,62 @@ suite('VenvManager auto-selection for a project', () => {
         await manager.refresh(undefined);
 
         assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+    });
+
+    test('startup re-saving a recovered explicit pick does not let a later refresh replace it', async () => {
+        const originalVirtualEnv = process.env.VIRTUAL_ENV;
+        delete process.env.VIRTUAL_ENV;
+        try {
+            const toolsVenv = makeVenv(venvIn('tools'), '3.13.15');
+            const rootVenv = makeVenv(venvIn(), '3.14.8');
+            // Run the real storage functions against an in-memory persistent state.
+            (venvUtils.getVenvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+                realGetVenvSelectionForWorkspace(fsPath),
+            );
+            (venvUtils.getVenvForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+                realGetVenvForWorkspace(fsPath),
+            );
+            const stored: { [key: string]: unknown } = {};
+            const mockState = {
+                get: sinon.stub().callsFake(async () => stored),
+                set: sinon.stub().callsFake(async (_key: string, value: { [key: string]: unknown }) => {
+                    if (value !== stored) {
+                        Object.keys(stored).forEach((k) => delete stored[k]);
+                        Object.assign(stored, value);
+                    }
+                }),
+                clear: sinon.stub().resolves(),
+            };
+            sinon
+                .stub(persistentState, 'getWorkspacePersistentState')
+                .resolves(mockState as unknown as persistentState.PersistentState);
+            await fse.ensureFile(toolsVenv.environmentPath.fsPath);
+            await fse.ensureFile(rootVenv.environmentPath.fsPath);
+            sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv, rootVenv]);
+
+            // Seed the explicit user choice, as a previous explicit selection would have.
+            await venvUtils.setVenvForWorkspace(projectUri.fsPath, toolsVenv.environmentPath.fsPath);
+            const manager = await createManager();
+
+            assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+
+            // Startup re-saves the recovered pick as automatic.
+            await manager.set(projectUri, toolsVenv, undefined, { explicit: false });
+
+            // A later refresh discovers the project's own .venv; the explicit pick must stay.
+            await manager.refresh(undefined);
+
+            assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+            assert.deepStrictEqual(await venvUtils.getVenvSelectionForWorkspace(projectUri.fsPath), {
+                path: toolsVenv.environmentPath.fsPath,
+                explicit: true,
+            });
+        } finally {
+            if (originalVirtualEnv !== undefined) {
+                process.env.VIRTUAL_ENV = originalVirtualEnv;
+            }
+            await fse.remove(path.resolve('workspace'));
+        }
     });
 
     test('persists an automatic selection as non-explicit', async () => {

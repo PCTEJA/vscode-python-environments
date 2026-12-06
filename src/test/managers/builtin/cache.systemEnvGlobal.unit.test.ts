@@ -5,7 +5,10 @@ import * as persistentState from '../../../common/persistentState';
 import {
     clearSystemEnvCache,
     getSystemEnvForGlobal,
+    getSystemEnvSelectionForWorkspace,
     setSystemEnvForGlobal,
+    setSystemEnvForWorkspace,
+    setSystemEnvForWorkspaces,
     SYSTEM_GLOBAL_KEY,
     SYSTEM_WORKSPACE_KEY,
 } from '../../../managers/builtin/cache';
@@ -243,6 +246,58 @@ suite('builtin cache - system global env two-tier lookup', () => {
             await assert.rejects(clearSystemEnvCache(), /workspace clear failed/);
 
             assert.ok(globalMock.clear.calledOnce, 'globalState.clear should still be called');
+        });
+    });
+
+    suite('setSystemEnvForWorkspace explicit flag', () => {
+        test('does not downgrade a saved explicit selection when re-saving the same path as automatic', async () => {
+            workspaceMock.get
+                .withArgs(SYSTEM_WORKSPACE_KEY)
+                .resolves({ '/workspace/project': { path: '/workspace/.venv', explicit: true } });
+
+            await setSystemEnvForWorkspace('/workspace/project', '/workspace/.venv', false);
+
+            assert.deepStrictEqual(workspaceMock.set.firstCall.args[1]['/workspace/project'], {
+                path: '/workspace/.venv',
+                explicit: true,
+            });
+        });
+
+        test('records a different path as automatic when re-saving as automatic', async () => {
+            workspaceMock.get
+                .withArgs(SYSTEM_WORKSPACE_KEY)
+                .resolves({ '/workspace/project': { path: '/workspace/.venv-old', explicit: true } });
+
+            await setSystemEnvForWorkspace('/workspace/project', '/workspace/.venv', false);
+
+            assert.deepStrictEqual(workspaceMock.set.firstCall.args[1]['/workspace/project'], {
+                path: '/workspace/.venv',
+                explicit: false,
+            });
+        });
+
+        test('keeps explicit selections explicit when re-saving several workspaces as automatic', async () => {
+            workspaceMock.get.withArgs(SYSTEM_WORKSPACE_KEY).resolves({
+                '/workspace/first': { path: '/workspace/.venv', explicit: true },
+                '/workspace/second': { path: '/workspace/.venv-other', explicit: true },
+            });
+
+            await setSystemEnvForWorkspaces(['/workspace/first', '/workspace/second'], '/workspace/.venv', false);
+
+            const written = workspaceMock.set.firstCall.args[1];
+            assert.deepStrictEqual(written['/workspace/first'], { path: '/workspace/.venv', explicit: true });
+            assert.deepStrictEqual(written['/workspace/second'], { path: '/workspace/.venv', explicit: false });
+        });
+
+        test('reports a saved automatic selection as non-explicit', async () => {
+            workspaceMock.get
+                .withArgs(SYSTEM_WORKSPACE_KEY)
+                .resolves({ '/workspace/project': { path: '/workspace/.venv', explicit: false } });
+
+            assert.deepStrictEqual(await getSystemEnvSelectionForWorkspace('/workspace/project'), {
+                path: '/workspace/.venv',
+                explicit: false,
+            });
         });
     });
 });

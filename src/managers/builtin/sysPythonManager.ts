@@ -563,6 +563,8 @@ export class SysPythonManager implements EnvironmentManager {
     }
 
     private async loadEnvMap() {
+        const previousGlobalEnv = this.globalEnv;
+        const previousProjectEnvs = new Map(this.fsPathToEnv);
         this.globalEnv = undefined;
         this.fsPathToEnv.clear();
 
@@ -586,6 +588,7 @@ export class SysPythonManager implements EnvironmentManager {
 
         // Try to find workspace environments
         const projects = this.api.getPythonProjects();
+        const events: DidChangeEnvironmentEventArgs[] = [];
 
         // Iterate over each project
         for (const project of projects) {
@@ -612,8 +615,24 @@ export class SysPythonManager implements EnvironmentManager {
                         this.log.error(`Failed to resolve python environment: ${env}`);
                     }
                 }
+            } else if (saved) {
+                // The saved pick was automatic, so it does not pin the selection and the
+                // project falls back to the global interpreter. Drop the stale entry so
+                // the fast startup path does not resurrect it.
+                await setSystemEnvForWorkspace(originalPath, undefined);
+            }
+
+            const previous =
+                previousProjectEnvs.get(normalizedPath) ??
+                (saved ? this.findEnvironmentByPath(saved.path) : undefined) ??
+                previousGlobalEnv;
+            const current = this.fsPathToEnv.get(normalizedPath) ?? this.globalEnv;
+            if (previous?.envId.id !== current?.envId.id) {
+                events.push({ uri: project.uri, old: previous, new: current });
             }
         }
+
+        events.forEach((e) => this._onDidChangeEnvironment.fire(e));
     }
 
     /**
