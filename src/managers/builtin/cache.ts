@@ -47,6 +47,16 @@ function toSystemWorkspaceSelection(
     return undefined;
 }
 
+function systemSelectionsEqual(
+    current: SystemWorkspaceSelection | undefined,
+    expected: SystemWorkspaceSelection | undefined,
+): boolean {
+    if (current === undefined || expected === undefined) {
+        return current === expected;
+    }
+    return normalizePath(current.path) === normalizePath(expected.path) && current.explicit === expected.explicit;
+}
+
 export async function getSystemEnvSelectionForWorkspace(
     fsPath: string,
 ): Promise<SystemWorkspaceSelection | undefined> {
@@ -124,18 +134,14 @@ export async function setSystemEnvForWorkspaces(
  */
 export async function setSystemEnvForWorkspaceIfUnchanged(
     fsPath: string,
-    expected: SystemWorkspaceSelection,
+    expected: SystemWorkspaceSelection | undefined,
     envPath: string | undefined,
     explicit = true,
 ): Promise<boolean> {
     const state = await getWorkspacePersistentState();
     const data: { [key: string]: PersistedSystemWorkspaceSelection } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
     const current = toSystemWorkspaceSelection(data[fsPath]);
-    if (
-        !current ||
-        normalizePath(current.path) !== normalizePath(expected.path) ||
-        current.explicit !== expected.explicit
-    ) {
+    if (!systemSelectionsEqual(current, expected)) {
         return false;
     }
     if (envPath) {
@@ -145,6 +151,39 @@ export async function setSystemEnvForWorkspaceIfUnchanged(
     }
     await state.set(SYSTEM_WORKSPACE_KEY, data);
     return true;
+}
+
+/**
+ * Writes the saved selections for several workspaces, but only for the workspaces whose stored
+ * entry still matches the expected one. The comparisons and the mutations happen in the same
+ * synchronous block after the state read, so a selection saved concurrently is never silently
+ * overwritten or deleted. Returns the fsPaths that were actually written, so callers only apply
+ * the change in memory for those workspaces.
+ */
+export async function setSystemEnvForWorkspacesIfUnchanged(
+    fsPaths: string[],
+    expected: ReadonlyMap<string, SystemWorkspaceSelection | undefined>,
+    envPath: string | undefined,
+    explicit = true,
+): Promise<string[]> {
+    const state = await getWorkspacePersistentState();
+    const data: { [key: string]: PersistedSystemWorkspaceSelection } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
+    const written: string[] = [];
+    for (const fsPath of fsPaths) {
+        if (!systemSelectionsEqual(toSystemWorkspaceSelection(data[fsPath]), expected.get(fsPath))) {
+            continue;
+        }
+        if (envPath) {
+            data[fsPath] = { path: envPath, explicit };
+        } else {
+            delete data[fsPath];
+        }
+        written.push(fsPath);
+    }
+    if (written.length > 0) {
+        await state.set(SYSTEM_WORKSPACE_KEY, data);
+    }
+    return written;
 }
 
 /**

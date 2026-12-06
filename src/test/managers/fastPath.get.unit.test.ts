@@ -13,7 +13,8 @@ import {
     PythonEnvironmentApi,
     PythonProject,
 } from '../../api';
-import { createDeferred } from '../../common/utils/deferred';
+import { createDeferred, Deferred } from '../../common/utils/deferred';
+import { tryFastPathGet } from '../../managers/common/fastPath';
 import * as windowApis from '../../common/window.apis';
 import * as sysCache from '../../managers/builtin/cache';
 import { SysPythonManager } from '../../managers/builtin/sysPythonManager';
@@ -331,13 +332,81 @@ suite('Manager get() fast path', () => {
 
             const result = await manager.get(testUri);
             assert.strictEqual(result, mockEnv);
-            assert.ok(getVenvStub.calledOnce);
+            // The fast path re-reads the persisted path after resolving, so a
+            // replacement saved while resolution was running is not returned stale.
+            assert.ok(getVenvStub.calledTwice);
             assert.ok(resolveVenvStub.calledOnce);
 
             await new Promise((resolve) => setImmediate(resolve));
 
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             assert.strictEqual((manager as any)._initialized, undefined, 'Should clear initialized after failure');
+        });
+
+        test('fast path: does not return a resolution whose saved path changed while it was running', async () => {
+            const oldPath = path.resolve('test-workspace', '.venv');
+            const newPath = path.resolve('test-workspace', 'tools', '.venv');
+            const oldEnv = createMockEnv(VENV_MANAGER_ID, oldPath);
+            let savedPath = oldPath;
+            let resolveRelease!: () => void;
+            const resolveGate = new Promise<void>((resolve) => {
+                resolveRelease = resolve;
+            });
+            let resolveReachedResolve!: () => void;
+            const resolveReached = new Promise<void>((resolve) => {
+                resolveReachedResolve = resolve;
+            });
+            const getPersistedStub = sandbox.stub().callsFake(async () => savedPath);
+            const resolveStub = sandbox.stub().callsFake(async () => {
+                resolveReachedResolve();
+                await resolveGate;
+                return oldEnv;
+            });
+            const startBackgroundInit = sandbox.stub().resolves();
+            let initialized: Deferred<void> | undefined;
+            const resultPromise = tryFastPathGet({
+                initialized,
+                setInitialized: (deferred) => {
+                    initialized = deferred;
+                },
+                scope: testUri,
+                label: 'venv',
+                getProjectFsPath: (s) => s.fsPath,
+                getPersistedPath: getPersistedStub,
+                resolve: resolveStub,
+                startBackgroundInit,
+            });
+            await resolveReached;
+
+            // Discovery replaces the saved pick while resolution is running.
+            savedPath = newPath;
+            resolveRelease();
+            const result = await resultPromise;
+
+            assert.strictEqual(result, undefined);
+        });
+
+        test('fast path: returns the resolution when the saved path is unchanged', async () => {
+            const persistedPath = path.resolve('test-workspace', '.venv');
+            const mockEnv = createMockEnv(VENV_MANAGER_ID, persistedPath);
+            const getPersistedStub = sandbox.stub().resolves(persistedPath);
+            const resolveStub = sandbox.stub().resolves(mockEnv);
+            let initialized: Deferred<void> | undefined;
+            const result = await tryFastPathGet({
+                initialized,
+                setInitialized: (deferred) => {
+                    initialized = deferred;
+                },
+                scope: testUri,
+                label: 'venv',
+                getProjectFsPath: (s) => s.fsPath,
+                getPersistedPath: getPersistedStub,
+                resolve: resolveStub,
+                startBackgroundInit: sandbox.stub().resolves(),
+            });
+
+            assert.deepStrictEqual(result, { env: mockEnv });
+            assert.ok(getPersistedStub.calledTwice);
         });
 
         test('fast path: uses scope.fsPath when getPythonProject returns undefined', async () => {

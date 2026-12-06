@@ -185,6 +185,16 @@ function toVenvWorkspaceSelection(
     return undefined;
 }
 
+function selectionsEqual(
+    current: VenvWorkspaceSelection | undefined,
+    expected: VenvWorkspaceSelection | undefined,
+): boolean {
+    if (current === undefined || expected === undefined) {
+        return current === expected;
+    }
+    return normalizePath(current.path) === normalizePath(expected.path) && current.explicit === expected.explicit;
+}
+
 async function readPersistedVenvSelection(fsPath: string): Promise<VenvWorkspaceSelection | undefined> {
     const state = await getWorkspacePersistentState();
     const data: { [key: string]: PersistedVenvWorkspaceSelection } | undefined = await state.get(
@@ -314,18 +324,14 @@ export async function setVenvForWorkspaces(
  */
 export async function setVenvForWorkspaceIfUnchanged(
     fsPath: string,
-    expected: VenvWorkspaceSelection,
+    expected: VenvWorkspaceSelection | undefined,
     envPath: string | undefined,
     explicit = true,
 ): Promise<boolean> {
     const state = await getWorkspacePersistentState();
     const data: { [key: string]: PersistedVenvWorkspaceSelection } = (await state.get(VENV_WORKSPACE_KEY)) ?? {};
     const current = toVenvWorkspaceSelection(data[fsPath]);
-    if (
-        !current ||
-        normalizePath(current.path) !== normalizePath(expected.path) ||
-        current.explicit !== expected.explicit
-    ) {
+    if (!selectionsEqual(current, expected)) {
         return false;
     }
     if (envPath) {
@@ -342,6 +348,47 @@ export async function setVenvForWorkspaceIfUnchanged(
     }
     await state.set(VENV_WORKSPACE_KEY, data);
     return true;
+}
+
+/**
+ * Writes the saved selections for several workspaces, but only for the workspaces whose stored
+ * entry still matches the expected one. The comparisons and the mutations happen in the same
+ * synchronous block after the state read, so a selection saved concurrently is never silently
+ * overwritten or deleted. Returns the fsPaths that were actually written, so callers only apply
+ * the change in memory for those workspaces.
+ */
+export async function setVenvForWorkspacesIfUnchanged(
+    fsPaths: string[],
+    expected: ReadonlyMap<string, VenvWorkspaceSelection | undefined>,
+    envPath: string | undefined,
+    explicit = true,
+): Promise<string[]> {
+    const state = await getWorkspacePersistentState();
+    const data: { [key: string]: PersistedVenvWorkspaceSelection } = (await state.get(VENV_WORKSPACE_KEY)) ?? {};
+    const written: string[] = [];
+    for (const fsPath of fsPaths) {
+        if (!selectionsEqual(toVenvWorkspaceSelection(data[fsPath]), expected.get(fsPath))) {
+            continue;
+        }
+        if (envPath) {
+            // As in setVenvForWorkspaces, an activated environment stays explicit.
+            let flag = explicit;
+            if (!flag && process.env.VIRTUAL_ENV) {
+                const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
+                if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+                    flag = true;
+                }
+            }
+            data[fsPath] = { path: envPath, explicit: flag };
+        } else {
+            delete data[fsPath];
+        }
+        written.push(fsPath);
+    }
+    if (written.length > 0) {
+        await state.set(VENV_WORKSPACE_KEY, data);
+    }
+    return written;
 }
 
 export async function getVenvForGlobal(): Promise<string | undefined> {

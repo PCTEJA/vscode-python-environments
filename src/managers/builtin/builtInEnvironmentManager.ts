@@ -76,6 +76,7 @@ import {
     setVenvForWorkspace,
     setVenvForWorkspaceIfUnchanged,
     setVenvForWorkspaces,
+    setVenvForWorkspacesIfUnchanged,
 } from './venvUtils';
 
 export class BuiltInEnvironmentManager implements EnvironmentManager {
@@ -663,18 +664,34 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                 }
             }
 
-            const before = this.setProjectSelection(pw.uri.fsPath, environment);
             // An automatic write never overwrites an explicit saved selection, which may be
             // recorded under an alias path that differs from the resolved environment.
             // The persisted selection is read without the VIRTUAL_ENV fallback: an activated
             // environment reads back as explicit even when nothing was ever persisted, and
-            // skipping the write would leave it unsaved once it is deactivated.
-            let skipPersist = false;
+            // skipping the write would leave it unsaved once it is deactivated. The guard
+            // runs before anything changes in memory, and the write is conditional on the
+            // entry still being the one the guard read, so a selection saved while the
+            // guard was reading is neither overwritten in storage nor displaced in memory.
+            // The in-memory selection only changes once the write has landed.
             if (environment && options?.explicit === false) {
                 const saved = await getPersistedVenvSelectionForWorkspace(pw.uri.fsPath);
-                skipPersist = saved?.explicit ?? false;
+                if (saved?.explicit) {
+                    return;
+                }
+                const persisted = await setVenvForWorkspaceIfUnchanged(
+                    pw.uri.fsPath,
+                    saved,
+                    environment.environmentPath.fsPath,
+                    false,
+                );
+                if (!persisted) {
+                    return;
+                }
             }
-            if (!skipPersist) {
+
+            const before = this.setProjectSelection(pw.uri.fsPath, environment);
+            if (!(environment && options?.explicit === false)) {
+                // An automatic write was already persisted above.
                 await setVenvForWorkspace(pw.uri.fsPath, environment?.environmentPath.fsPath, options?.explicit ?? true);
             }
 
@@ -693,32 +710,54 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                     }
                 });
 
-            const before: Map<string, PythonEnvironment | undefined> = new Map();
-            projects.forEach((p) => {
-                before.set(p.uri.fsPath, this.setProjectSelection(p.uri.fsPath, environment));
-            });
-
             // An automatic write never overwrites an explicit saved selection, which may be
             // recorded under an alias path that differs from the resolved environment.
-            let writable = projects;
+            // The persisted selections are read without the VIRTUAL_ENV fallback: an activated
+            // environment reads back as explicit even when nothing was ever persisted, and
+            // skipping the write would leave it unsaved once it is deactivated. The batch
+            // write is conditional on each entry still being the one the guard read, so a
+            // selection saved while the guard was reading is neither overwritten in storage
+            // nor displaced in memory. The in-memory selection only changes for the
+            // workspaces the write actually landed for.
+            let written = projects.map((p) => p.uri.fsPath);
             if (environment && options?.explicit === false) {
-                writable = [];
+                const expected = new Map<string, { path: string; explicit: boolean } | undefined>();
+                const writable: PythonProject[] = [];
                 for (const p of projects) {
                     const saved = await getPersistedVenvSelectionForWorkspace(p.uri.fsPath);
                     if (!saved?.explicit) {
                         writable.push(p);
+                        expected.set(p.uri.fsPath, saved);
                     }
                 }
-            }
-            if (writable.length > 0) {
-                await setVenvForWorkspaces(
+                written = await setVenvForWorkspacesIfUnchanged(
                     writable.map((p) => p.uri.fsPath),
+                    expected,
+                    environment.environmentPath.fsPath,
+                    false,
+                );
+            }
+
+            const writtenSet = new Set(written);
+            const before: Map<string, PythonEnvironment | undefined> = new Map();
+            projects.forEach((p) => {
+                if (writtenSet.has(p.uri.fsPath)) {
+                    before.set(p.uri.fsPath, this.setProjectSelection(p.uri.fsPath, environment));
+                }
+            });
+            if (!(environment && options?.explicit === false) && written.length > 0) {
+                // An automatic write was already persisted above.
+                await setVenvForWorkspaces(
+                    written,
                     environment?.environmentPath.fsPath,
                     options?.explicit ?? true,
                 );
             }
 
             projects.forEach((p) => {
+                if (!writtenSet.has(p.uri.fsPath)) {
+                    return;
+                }
                 const b = before.get(p.uri.fsPath);
                 if (b?.envId.id !== environment?.envId.id) {
                     this._onDidChangeEnvironment.fire({ uri: p.uri, old: b, new: environment });

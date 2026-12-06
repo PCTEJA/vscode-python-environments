@@ -162,6 +162,232 @@ suite('SysPythonManager saved selections', () => {
         assert.strictEqual(await manager.get(projectUri), listed);
     });
 
+    test('does not displace a saved explicit pick in memory when re-saving a different environment as automatic', async () => {
+        const manager = createManager();
+        await manager.initialize();
+        const [listed] = await manager.getEnvironments('all');
+        const newer = makeEnv(path.resolve('python314', 'python.exe'), '3.14.8');
+        const setWorkspace = sinon.stub(sysCache, 'setSystemEnvForWorkspace').resolves();
+
+        // Startup re-saves a different environment as automatic.
+        await manager.set(projectUri, newer, undefined, { explicit: false });
+
+        sinon.assert.notCalled(setWorkspace);
+        assert.strictEqual(await manager.get(projectUri), listed);
+    });
+
+    test('does not let an automatic set overwrite an explicit selection saved while its guard was reading', async () => {
+        const older = makeEnv(path.resolve('python312', 'python.exe'), '3.12.14');
+        const newer = makeEnv(path.resolve('python313', 'python.exe'), '3.13.15');
+        (sysUtils.refreshPythons as sinon.SinonStub).resolves([older, newer]);
+        (sysCache.getSystemEnvForGlobal as sinon.SinonStub).resolves(undefined);
+        // Run the real storage functions against an in-memory persistent state.
+        (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvSelectionForWorkspace(fsPath),
+        );
+        (sysCache.getSystemEnvForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvForWorkspace(fsPath),
+        );
+        const stored: { [key: string]: unknown } = {};
+        const mockState = {
+            get: sinon.stub().callsFake(async () => stored),
+            set: sinon.stub().callsFake(async (_key: string, value: { [key: string]: unknown }) => {
+                if (value !== stored) {
+                    Object.keys(stored).forEach((k) => delete stored[k]);
+                    Object.assign(stored, value);
+                }
+            }),
+            clear: sinon.stub().resolves(),
+        };
+        sinon
+            .stub(persistentState, 'getWorkspacePersistentState')
+            .resolves(mockState as unknown as persistentState.PersistentState);
+
+        // Seed the automatic pick, as a previous automatic selection would have.
+        await sysCache.setSystemEnvForWorkspace(projectUri.fsPath, older.environmentPath.fsPath, false);
+        const manager = createManager();
+        await manager.initialize();
+        assert.strictEqual(await manager.get(projectUri), newer);
+
+        // The stale automatic entry was dropped by initialization, so seed it again for the set.
+        await sysCache.setSystemEnvForWorkspace(projectUri.fsPath, older.environmentPath.fsPath, false);
+
+        // Pause the automatic set inside its guard read.
+        let releaseGuard!: () => void;
+        const guardGate = new Promise<void>((resolve) => {
+            releaseGuard = resolve;
+        });
+        let guardReachedResolve!: () => void;
+        const guardReached = new Promise<void>((resolve) => {
+            guardReachedResolve = resolve;
+        });
+        (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).callsFake(async () => {
+            guardReachedResolve();
+            await guardGate;
+            return { path: older.environmentPath.fsPath, explicit: false };
+        });
+        const setting = manager.set(projectUri, newer, undefined, { explicit: false });
+        await guardReached;
+
+        // The user explicitly selects the older interpreter while the guard is paused.
+        await manager.set(projectUri, older, undefined, { explicit: true });
+        releaseGuard();
+        await setting;
+
+        assert.strictEqual(await manager.get(projectUri), older);
+        (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvSelectionForWorkspace(fsPath),
+        );
+        assert.deepStrictEqual(await sysCache.getSystemEnvSelectionForWorkspace(projectUri.fsPath), {
+            path: older.environmentPath.fsPath,
+            explicit: true,
+        });
+    });
+
+    test('does not let an automatic batch set overwrite an explicit selection saved while its guard was reading', async () => {
+        const older = makeEnv(path.resolve('python312', 'python.exe'), '3.12.14');
+        const newer = makeEnv(path.resolve('python313', 'python.exe'), '3.13.15');
+        const newest = makeEnv(path.resolve('python314', 'python.exe'), '3.14.8');
+        (sysUtils.refreshPythons as sinon.SinonStub).resolves([older, newer]);
+        (sysCache.getSystemEnvForGlobal as sinon.SinonStub).resolves(undefined);
+        // Run the real storage functions against an in-memory persistent state.
+        (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvSelectionForWorkspace(fsPath),
+        );
+        (sysCache.getSystemEnvForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvForWorkspace(fsPath),
+        );
+        const stored: { [key: string]: unknown } = {};
+        const mockState = {
+            get: sinon.stub().callsFake(async () => stored),
+            set: sinon.stub().callsFake(async (_key: string, value: { [key: string]: unknown }) => {
+                if (value !== stored) {
+                    Object.keys(stored).forEach((k) => delete stored[k]);
+                    Object.assign(stored, value);
+                }
+            }),
+            clear: sinon.stub().resolves(),
+        };
+        sinon
+            .stub(persistentState, 'getWorkspacePersistentState')
+            .resolves(mockState as unknown as persistentState.PersistentState);
+
+        const firstUri = Uri.file(path.resolve('project'));
+        const secondUri = Uri.file(path.resolve('project-two'));
+        const firstProject = { uri: firstUri } as PythonProject;
+        const secondProject = { uri: secondUri } as PythonProject;
+        const api = {
+            getPythonProject: (uri: Uri) => {
+                if (uri.fsPath === firstUri.fsPath) {
+                    return firstProject;
+                }
+                if (uri.fsPath === secondUri.fsPath) {
+                    return secondProject;
+                }
+                return undefined;
+            },
+            getPythonProjects: () => [firstProject, secondProject],
+        } as unknown as PythonEnvironmentApi;
+        const log = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() } as unknown as LogOutputChannel;
+        const manager = new SysPythonManager({} as NativePythonFinder, api, log);
+
+        // Seed the automatic pick for the first project.
+        await sysCache.setSystemEnvForWorkspace(firstUri.fsPath, older.environmentPath.fsPath, false);
+        await manager.initialize();
+        assert.strictEqual(await manager.get(firstUri), newer);
+
+        // The stale automatic entry was dropped by initialization, so seed it again for the set.
+        await sysCache.setSystemEnvForWorkspace(firstUri.fsPath, older.environmentPath.fsPath, false);
+        const events: DidChangeEnvironmentEventArgs[] = [];
+        manager.onDidChangeEnvironment((e) => events.push(e));
+
+        // Pause the automatic batch set inside its guard read for the first project.
+        let releaseGuard!: () => void;
+        const guardGate = new Promise<void>((resolve) => {
+            releaseGuard = resolve;
+        });
+        let guardReachedResolve!: () => void;
+        const guardReached = new Promise<void>((resolve) => {
+            guardReachedResolve = resolve;
+        });
+        let guardCalls = 0;
+        (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).callsFake(async () => {
+            guardCalls++;
+            if (guardCalls === 1) {
+                guardReachedResolve();
+                await guardGate;
+                return { path: older.environmentPath.fsPath, explicit: false };
+            }
+            return undefined;
+        });
+        const setting = manager.set([firstUri, secondUri], newest, undefined, { explicit: false });
+        await guardReached;
+
+        // The user explicitly selects the older interpreter for the first project.
+        await manager.set(firstUri, older, undefined, { explicit: true });
+        releaseGuard();
+        await setting;
+
+        assert.strictEqual(await manager.get(firstUri), older);
+        assert.strictEqual(await manager.get(secondUri), newest);
+        (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvSelectionForWorkspace(fsPath),
+        );
+        assert.deepStrictEqual(await sysCache.getSystemEnvSelectionForWorkspace(firstUri.fsPath), {
+            path: older.environmentPath.fsPath,
+            explicit: true,
+        });
+        assert.deepStrictEqual(await sysCache.getSystemEnvSelectionForWorkspace(secondUri.fsPath), {
+            path: newest.environmentPath.fsPath,
+            explicit: false,
+        });
+        // Only the second project's selection changes.
+        assert.deepStrictEqual(
+            events.map((e) => ({ uri: e.uri, old: e.old, new: e.new })),
+            [{ uri: secondUri, old: undefined, new: newest }],
+        );
+    });
+
+    test('keeps a saved automatic pick that already points at the global interpreter', async () => {
+        const older = makeEnv(path.resolve('python312', 'python.exe'), '3.12.14');
+        const newer = makeEnv(path.resolve('python313', 'python.exe'), '3.13.15');
+        (sysUtils.refreshPythons as sinon.SinonStub).resolves([older, newer]);
+        (sysCache.getSystemEnvForGlobal as sinon.SinonStub).resolves(undefined);
+        // Run the real storage functions against an in-memory persistent state.
+        (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvSelectionForWorkspace(fsPath),
+        );
+        (sysCache.getSystemEnvForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvForWorkspace(fsPath),
+        );
+        const stored: { [key: string]: unknown } = {};
+        const mockState = {
+            get: sinon.stub().callsFake(async () => stored),
+            set: sinon.stub().callsFake(async (_key: string, value: { [key: string]: unknown }) => {
+                if (value !== stored) {
+                    Object.keys(stored).forEach((k) => delete stored[k]);
+                    Object.assign(stored, value);
+                }
+            }),
+            clear: sinon.stub().resolves(),
+        };
+        sinon
+            .stub(persistentState, 'getWorkspacePersistentState')
+            .resolves(mockState as unknown as persistentState.PersistentState);
+
+        // Seed the automatic pick pointing at the interpreter discovery selects globally.
+        await sysCache.setSystemEnvForWorkspace(projectUri.fsPath, newer.environmentPath.fsPath, false);
+        const manager = createManager();
+        await manager.initialize();
+
+        assert.strictEqual(await manager.get(projectUri), newer);
+        // The entry is kept, so the fast startup path can still use it.
+        assert.deepStrictEqual(await sysCache.getSystemEnvSelectionForWorkspace(projectUri.fsPath), {
+            path: newer.environmentPath.fsPath,
+            explicit: false,
+        });
+    });
+
     test('does not let a refresh delete an explicit selection saved while persistence was reading', async () => {
         const older = makeEnv(path.resolve('python312', 'python.exe'), '3.12.14');
         const newer = makeEnv(path.resolve('python313', 'python.exe'), '3.13.15');

@@ -39,6 +39,7 @@ import {
     setSystemEnvForWorkspace,
     setSystemEnvForWorkspaceIfUnchanged,
     setSystemEnvForWorkspaces,
+    setSystemEnvForWorkspacesIfUnchanged,
 } from './cache';
 import {
     getDefaultGlobalPython,
@@ -372,6 +373,27 @@ export class SysPythonManager implements EnvironmentManager {
                 `[SYS_SET] scope=${scope.fsPath}, project=${pw.uri.fsPath}, ` +
                     `normalizedKey=${normalizedPwPath}, env=${environment?.envId?.id ?? 'undefined'}`,
             );
+            // An automatic write never overwrites an explicit saved selection, which may be
+            // recorded under an alias path that differs from the resolved environment.
+            // The guard runs before anything changes in memory, and the write is conditional
+            // on the entry still being the one the guard read, so a selection saved while
+            // the guard was reading is neither overwritten in storage nor displaced in memory.
+            // The in-memory selection only changes once the write has landed.
+            if (environment && options?.explicit === false) {
+                const saved = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
+                if (saved?.explicit) {
+                    return;
+                }
+                const persisted = await setSystemEnvForWorkspaceIfUnchanged(
+                    pw.uri.fsPath,
+                    saved,
+                    environment.environmentPath.fsPath,
+                    false,
+                );
+                if (!persisted) {
+                    return;
+                }
+            }
             if (environment) {
                 this.fsPathToEnv.set(normalizedPwPath, environment);
             } else {
@@ -381,14 +403,8 @@ export class SysPythonManager implements EnvironmentManager {
                 normalizedPwPath,
                 (this.projectSelectionRevisions.get(normalizedPwPath) ?? 0) + 1,
             );
-            // An automatic write never overwrites an explicit saved selection, which may be
-            // recorded under an alias path that differs from the resolved environment.
-            let skipPersist = false;
-            if (environment && options?.explicit === false) {
-                const saved = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
-                skipPersist = saved?.explicit ?? false;
-            }
-            if (!skipPersist) {
+            if (!(environment && options?.explicit === false)) {
+                // An automatic write was already persisted above.
                 await setSystemEnvForWorkspace(
                     pw.uri.fsPath,
                     environment?.environmentPath.fsPath,
@@ -407,8 +423,37 @@ export class SysPythonManager implements EnvironmentManager {
                     }
                 });
 
+            // An automatic write never overwrites an explicit saved selection, which may be
+            // recorded under an alias path that differs from the resolved environment.
+            // The batch write is conditional on each entry still being the one the guard
+            // read, so a selection saved while the guard was reading is neither overwritten
+            // in storage nor displaced in memory. The in-memory selection only changes for
+            // the workspaces the write actually landed for.
+            let written = projects.map((p) => p.uri.fsPath);
+            if (environment && options?.explicit === false) {
+                const expected = new Map<string, { path: string; explicit: boolean } | undefined>();
+                const writable: PythonProject[] = [];
+                for (const p of projects) {
+                    const saved = await getSystemEnvSelectionForWorkspace(p.uri.fsPath);
+                    if (!saved?.explicit) {
+                        writable.push(p);
+                        expected.set(p.uri.fsPath, saved);
+                    }
+                }
+                written = await setSystemEnvForWorkspacesIfUnchanged(
+                    writable.map((p) => p.uri.fsPath),
+                    expected,
+                    environment.environmentPath.fsPath,
+                    false,
+                );
+            }
+
+            const writtenSet = new Set(written);
             const before: Map<string, PythonEnvironment | undefined> = new Map();
             projects.forEach((p) => {
+                if (!writtenSet.has(p.uri.fsPath)) {
+                    return;
+                }
                 const normalizedPath = normalizePath(p.uri.fsPath);
                 before.set(p.uri.fsPath, this.fsPathToEnv.get(normalizedPath));
                 if (environment) {
@@ -421,28 +466,19 @@ export class SysPythonManager implements EnvironmentManager {
                     (this.projectSelectionRevisions.get(normalizedPath) ?? 0) + 1,
                 );
             });
-
-            // An automatic write never overwrites an explicit saved selection, which may be
-            // recorded under an alias path that differs from the resolved environment.
-            let writable = projects;
-            if (environment && options?.explicit === false) {
-                writable = [];
-                for (const p of projects) {
-                    const saved = await getSystemEnvSelectionForWorkspace(p.uri.fsPath);
-                    if (!saved?.explicit) {
-                        writable.push(p);
-                    }
-                }
-            }
-            if (writable.length > 0) {
+            if (!(environment && options?.explicit === false) && written.length > 0) {
+                // An automatic write was already persisted above.
                 await setSystemEnvForWorkspaces(
-                    writable.map((p) => p.uri.fsPath),
+                    written,
                     environment?.environmentPath.fsPath,
                     options?.explicit ?? true,
                 );
             }
 
             projects.forEach((p) => {
+                if (!writtenSet.has(p.uri.fsPath)) {
+                    return;
+                }
                 const b = before.get(p.uri.fsPath);
                 if (b?.envId.id !== environment?.envId.id) {
                     this._onDidChangeEnvironment.fire({ uri: p.uri, old: b, new: environment });
@@ -663,11 +699,16 @@ export class SysPythonManager implements EnvironmentManager {
             } else if (saved) {
                 // The saved pick was automatic, so it does not pin the selection and the
                 // project falls back to the global interpreter. Drop the stale entry so
-                // the fast startup path does not resurrect it. The deletion is conditional
+                // the fast startup path does not resurrect it, unless it already points
+                // at the global interpreter now selected: that entry is still the fast
+                // path's way back to the same interpreter. The deletion is conditional
                 // on the entry still being the automatic one read above, so a selection
                 // saved concurrently is never deleted; the check runs inside the storage
                 // operation, next to the mutation.
-                await setSystemEnvForWorkspaceIfUnchanged(originalPath, saved, undefined);
+                const globalPath = this.globalEnv?.environmentPath.fsPath;
+                if (!globalPath || normalizePath(globalPath) !== normalizePath(saved.path)) {
+                    await setSystemEnvForWorkspaceIfUnchanged(originalPath, saved, undefined);
+                }
             }
 
             const previous =

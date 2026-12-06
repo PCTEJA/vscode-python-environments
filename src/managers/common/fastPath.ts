@@ -9,6 +9,7 @@ import { StopWatch } from '../../common/stopWatch';
 import { EventNames } from '../../common/telemetry/constants';
 import { sendTelemetryEvent } from '../../common/telemetry/sender';
 import { createDeferred, Deferred } from '../../common/utils/deferred';
+import { normalizePath } from '../../common/utils/pathUtils';
 
 /**
  * Options for the fast-path resolution in manager.get().
@@ -138,6 +139,18 @@ export async function tryFastPathGet(opts: FastPathOptions): Promise<FastPathRes
             try {
                 const resolved = await opts.resolve(persistedPath);
                 if (resolved) {
+                    // Discovery may have replaced the saved pick while resolution was
+                    // running; returning the stale result would undo that replacement
+                    // when the caller re-saves it. Fall through to the slow path, which
+                    // reads the current selection, when the saved path has changed.
+                    const current = await getGlobalPersistedPath();
+                    if (!current || normalizePath(current) !== normalizePath(persistedPath)) {
+                        sendTelemetryEvent(EventNames.GLOBAL_ENV_CACHE, cacheStopWatch.elapsedTime, {
+                            managerLabel: opts.label,
+                            result: 'stale',
+                        });
+                        return undefined;
+                    }
                     sendTelemetryEvent(EventNames.GLOBAL_ENV_CACHE, cacheStopWatch.elapsedTime, {
                         managerLabel: opts.label,
                         result: 'hit',
@@ -182,6 +195,14 @@ export async function tryFastPathGet(opts: FastPathOptions): Promise<FastPathRes
             try {
                 const resolved = await opts.resolve(persistedPath);
                 if (resolved) {
+                    // Discovery may have replaced the saved pick while resolution was
+                    // running; returning the stale result would undo that replacement
+                    // when the caller re-saves it. Fall through to the slow path, which
+                    // reads the current selection, when the saved path has changed.
+                    const current = await opts.getPersistedPath(opts.getProjectFsPath(scope));
+                    if (!current || normalizePath(current) !== normalizePath(persistedPath)) {
+                        return undefined;
+                    }
                     return { env: resolved };
                 }
             } catch (err) {

@@ -238,8 +238,11 @@ suite('tryFastPathGet', () => {
         const { opts } = createOpts({ scope, getProjectFsPath });
         await tryFastPathGet(opts);
 
-        assert.ok(getProjectFsPath.calledOnce);
+        // The fast path re-reads the persisted path after resolving, so a
+        // replacement saved while resolution was running is not returned stale.
+        assert.ok(getProjectFsPath.calledTwice);
         assert.strictEqual(getProjectFsPath.firstCall.args[0], scope);
+        assert.strictEqual(getProjectFsPath.secondCall.args[0], scope);
     });
 
     test('passes project fsPath to getPersistedPath', async () => {
@@ -294,12 +297,16 @@ suite('tryFastPathGet', () => {
 
     test('sets initialized before awaiting persisted path', async () => {
         let releasePersistedRead: (() => void) | undefined;
-        const getPersistedPath = sinon.stub().callsFake(
-            () =>
-                new Promise<string | undefined>((resolve) => {
-                    releasePersistedRead = () => resolve(__filename);
-                }),
-        );
+        let firstRead = true;
+        const getPersistedPath = sinon.stub().callsFake(() => {
+            if (!firstRead) {
+                return Promise.resolve(__filename);
+            }
+            firstRead = false;
+            return new Promise<string | undefined>((resolve) => {
+                releasePersistedRead = () => resolve(__filename);
+            });
+        });
         const { opts, setInitialized } = createOpts({ getPersistedPath });
         const pending = tryFastPathGet(opts);
 
