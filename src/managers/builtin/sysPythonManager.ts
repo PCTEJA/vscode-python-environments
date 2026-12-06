@@ -72,6 +72,11 @@ export class SysPythonManager implements EnvironmentManager {
     private collection: PythonEnvironment[] = [];
     private readonly fsPathToEnv: Map<string, PythonEnvironment> = new Map();
     private readonly projectSelectionRevisions = new Map<string, number>();
+    // Explicit selections whose storage write has not landed yet, counted per project.
+    // A refresh that starts after the in-memory update but before the write lands must
+    // not replace them: its revision snapshot already includes the bump, so the revision
+    // check alone cannot tell that the saved pick is still the old automatic one.
+    private readonly pendingExplicitSelections = new Map<string, number>();
     private globalEnv: PythonEnvironment | undefined;
     private pymanagerPaths = new Set<string>();
     private retainedPymanagerPaths = new Set<string>();
@@ -387,56 +392,72 @@ export class SysPythonManager implements EnvironmentManager {
             // writer can land between the checks and the update.
             const revisionKey = normalizePath(pw.uri.fsPath);
             const revision = this.projectSelectionRevisions.get(revisionKey);
-            if (options?.explicit === false) {
-                const saved = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
-                if (saved?.explicit) {
-                    return;
+            // An explicit selection is pending until its storage write lands. A refresh
+            // starting in between must leave it alone: the revision snapshot it takes
+            // already includes this selection's bump.
+            const isExplicit = options?.explicit !== false;
+            if (isExplicit) {
+                this.trackPendingExplicitSelection(revisionKey);
+            }
+            try {
+                if (options?.explicit === false) {
+                    const saved = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
+                    if (saved?.explicit) {
+                        return;
+                    }
+                    if (environment) {
+                        const persisted = await setSystemEnvForWorkspaceIfUnchanged(
+                            pw.uri.fsPath,
+                            saved,
+                            environment.environmentPath.fsPath,
+                            false,
+                        );
+                        if (!persisted) {
+                            return;
+                        }
+                        const current = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
+                        if (
+                            !current ||
+                            normalizePath(current.path) !== normalizePath(environment.environmentPath.fsPath)
+                        ) {
+                            return;
+                        }
+                    } else {
+                        // A stale "no environment" result only removes a saved automatic pick.
+                        const cleared = await setSystemEnvForWorkspaceIfUnchanged(pw.uri.fsPath, saved, undefined);
+                        if (!cleared) {
+                            return;
+                        }
+                        const current = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
+                        if (current) {
+                            return;
+                        }
+                    }
+                    if (this.projectSelectionRevisions.get(revisionKey) !== revision) {
+                        return;
+                    }
                 }
                 if (environment) {
-                    const persisted = await setSystemEnvForWorkspaceIfUnchanged(
-                        pw.uri.fsPath,
-                        saved,
-                        environment.environmentPath.fsPath,
-                        false,
-                    );
-                    if (!persisted) {
-                        return;
-                    }
-                    const current = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
-                    if (!current || normalizePath(current.path) !== normalizePath(environment.environmentPath.fsPath)) {
-                        return;
-                    }
+                    this.fsPathToEnv.set(normalizedPwPath, environment);
                 } else {
-                    // A stale "no environment" result only removes a saved automatic pick.
-                    const cleared = await setSystemEnvForWorkspaceIfUnchanged(pw.uri.fsPath, saved, undefined);
-                    if (!cleared) {
-                        return;
-                    }
-                    const current = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
-                    if (current) {
-                        return;
-                    }
+                    this.fsPathToEnv.delete(normalizedPwPath);
                 }
-                if (this.projectSelectionRevisions.get(revisionKey) !== revision) {
-                    return;
-                }
-            }
-            if (environment) {
-                this.fsPathToEnv.set(normalizedPwPath, environment);
-            } else {
-                this.fsPathToEnv.delete(normalizedPwPath);
-            }
-            this.projectSelectionRevisions.set(
-                normalizedPwPath,
-                (this.projectSelectionRevisions.get(normalizedPwPath) ?? 0) + 1,
-            );
-            if (options?.explicit !== false) {
-                // An automatic write was already persisted above.
-                await setSystemEnvForWorkspace(
-                    pw.uri.fsPath,
-                    environment?.environmentPath.fsPath,
-                    options?.explicit ?? true,
+                this.projectSelectionRevisions.set(
+                    normalizedPwPath,
+                    (this.projectSelectionRevisions.get(normalizedPwPath) ?? 0) + 1,
                 );
+                if (options?.explicit !== false) {
+                    // An automatic write was already persisted above.
+                    await setSystemEnvForWorkspace(
+                        pw.uri.fsPath,
+                        environment?.environmentPath.fsPath,
+                        options?.explicit ?? true,
+                    );
+                }
+            } finally {
+                if (isExplicit) {
+                    this.untrackPendingExplicitSelection(revisionKey);
+                }
             }
         }
 
@@ -449,6 +470,14 @@ export class SysPythonManager implements EnvironmentManager {
                         projects.push(p);
                     }
                 });
+
+            // An explicit selection is pending until its storage write lands. A refresh
+            // starting in between must leave it alone: the revision snapshot it takes
+            // already includes this selection's bump.
+            const isExplicit = options?.explicit !== false;
+            if (isExplicit) {
+                projects.forEach((p) => this.trackPendingExplicitSelection(p.uri.fsPath));
+            }
 
             // An automatic write or clear never overwrites or deletes an explicit saved
             // selection, which may be recorded under an alias path that differs from the
@@ -559,20 +588,26 @@ export class SysPythonManager implements EnvironmentManager {
                     (this.projectSelectionRevisions.get(normalizedPath) ?? 0) + 1,
                 );
             });
-            if (projects.length > 0) {
-                await setSystemEnvForWorkspaces(
-                    projects.map((p) => p.uri.fsPath),
-                    environment?.environmentPath.fsPath,
-                    options?.explicit ?? true,
-                );
-            }
-
-            projects.forEach((p) => {
-                const b = before.get(p.uri.fsPath);
-                if (b?.envId.id !== environment?.envId.id) {
-                    this._onDidChangeEnvironment.fire({ uri: p.uri, old: b, new: environment });
+            try {
+                if (projects.length > 0) {
+                    await setSystemEnvForWorkspaces(
+                        projects.map((p) => p.uri.fsPath),
+                        environment?.environmentPath.fsPath,
+                        options?.explicit ?? true,
+                    );
                 }
-            });
+
+                projects.forEach((p) => {
+                    const b = before.get(p.uri.fsPath);
+                    if (b?.envId.id !== environment?.envId.id) {
+                        this._onDidChangeEnvironment.fire({ uri: p.uri, old: b, new: environment });
+                    }
+                });
+            } finally {
+                if (isExplicit) {
+                    projects.forEach((p) => this.untrackPendingExplicitSelection(p.uri.fsPath));
+                }
+            }
         }
     }
 
@@ -696,6 +731,21 @@ export class SysPythonManager implements EnvironmentManager {
         });
     }
 
+    private trackPendingExplicitSelection(fsPath: string): void {
+        const key = normalizePath(fsPath);
+        this.pendingExplicitSelections.set(key, (this.pendingExplicitSelections.get(key) ?? 0) + 1);
+    }
+
+    private untrackPendingExplicitSelection(fsPath: string): void {
+        const key = normalizePath(fsPath);
+        const count = (this.pendingExplicitSelections.get(key) ?? 0) - 1;
+        if (count <= 0) {
+            this.pendingExplicitSelections.delete(key);
+        } else {
+            this.pendingExplicitSelections.set(key, count);
+        }
+    }
+
     private fromEnvMap(uri: Uri): PythonEnvironment | undefined {
         const normalizedUri = normalizePath(uri.fsPath);
         // Find environment directly using the URI mapping
@@ -725,11 +775,21 @@ export class SysPythonManager implements EnvironmentManager {
     }
 
     private async loadEnvMap(selectionRevisions: ReadonlyMap<string, number>) {
-        const isCurrent = (key: string) => this.projectSelectionRevisions.get(key) === selectionRevisions.get(key);
+        const isCurrent = (key: string) =>
+            this.projectSelectionRevisions.get(key) === selectionRevisions.get(key) &&
+            (this.pendingExplicitSelections.get(key) ?? 0) === 0;
+
         const previousGlobalEnv = this.globalEnv;
         const previousProjectEnvs = new Map(this.fsPathToEnv);
         this.globalEnv = undefined;
-        this.fsPathToEnv.clear();
+        // Clear only the selections no explicit selection is pending for: the rest keep
+        // their in-memory pick until the queued write lands, and a later refresh then
+        // reads the saved explicit pick.
+        for (const key of this.fsPathToEnv.keys()) {
+            if (isCurrent(key)) {
+                this.fsPathToEnv.delete(key);
+            }
+        }
 
         // Try to find a global environment
         const fsPath = await getSystemEnvForGlobal();

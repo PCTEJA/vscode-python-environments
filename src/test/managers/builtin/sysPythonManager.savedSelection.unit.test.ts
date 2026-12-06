@@ -7,6 +7,7 @@ import * as sinon from 'sinon';
 import { LogOutputChannel, Uri } from 'vscode';
 import { EnvironmentChangeKind, DidChangeEnvironmentEventArgs, PythonEnvironment, PythonEnvironmentApi, PythonProject } from '../../../api';
 import * as windowApis from '../../../common/window.apis';
+import { normalizePath } from '../../../common/utils/pathUtils';
 import * as persistentState from '../../../common/persistentState';
 import * as sysCache from '../../../managers/builtin/cache';
 import * as pythonInstaller from '../../../managers/builtin/pythonInstaller';
@@ -18,6 +19,7 @@ import { SYSTEM_MANAGER_ID } from '../../../common/constants';
 // Captured before setup() stubs them, so tests can delegate back to the real storage functions.
 const realGetSystemEnvSelectionForWorkspace = sysCache.getSystemEnvSelectionForWorkspace;
 const realGetSystemEnvForWorkspace = sysCache.getSystemEnvForWorkspace;
+const realSetSystemEnvForWorkspaceIfUnchanged = sysCache.setSystemEnvForWorkspaceIfUnchanged;
 
 suite('SysPythonManager saved selections', () => {
     const projectUri = Uri.file(path.resolve('project'));
@@ -38,11 +40,17 @@ suite('SysPythonManager saved selections', () => {
         };
     }
 
-    function createManager(): SysPythonManager {
-        const project = { uri: projectUri } as PythonProject;
+    function createManager(projectUris: Uri[] = [projectUri]): SysPythonManager {
+        const projects = projectUris.map((uri) => ({ uri } as PythonProject));
         const api = {
-            getPythonProject: () => project,
-            getPythonProjects: () => [project],
+            getPythonProject: (uri: Uri) => {
+                const p = normalizePath(uri.fsPath);
+                return projects.find((proj) => {
+                    const root = normalizePath(proj.uri.fsPath);
+                    return p === root || p.startsWith(`${root}/`);
+                });
+            },
+            getPythonProjects: () => projects,
         } as unknown as PythonEnvironmentApi;
         const log = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() } as unknown as LogOutputChannel;
         return new SysPythonManager({} as NativePythonFinder, api, log);
@@ -311,6 +319,99 @@ suite('SysPythonManager saved selections', () => {
         (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
             realGetSystemEnvSelectionForWorkspace(fsPath),
         );
+        assert.deepStrictEqual(await sysCache.getSystemEnvSelectionForWorkspace(projectUri.fsPath), {
+            path: older.environmentPath.fsPath,
+            explicit: true,
+        });
+    });
+
+    test('does not let a refresh displace an explicit selection whose storage write is still queued', async () => {
+        const otherUri = Uri.file(path.resolve('other'));
+        const older = makeEnv(path.resolve('python312', 'python.exe'), '3.12.14');
+        const newer = makeEnv(path.resolve('python313', 'python.exe'), '3.13.15');
+        const other = makeEnv(path.resolve('python314', 'python.exe'), '3.14.8');
+        (sysUtils.refreshPythons as sinon.SinonStub).resolves([older, newer, other]);
+        (sysCache.getSystemEnvForGlobal as sinon.SinonStub).resolves(undefined);
+        // Run the real storage functions against an in-memory persistent state.
+        (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvSelectionForWorkspace(fsPath),
+        );
+        (sysCache.getSystemEnvForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvForWorkspace(fsPath),
+        );
+        const stored: { [key: string]: unknown } = {};
+        let pauseNextSet = false;
+        let setPausedResolve!: () => void;
+        const setPaused = new Promise<void>((resolve) => {
+            setPausedResolve = resolve;
+        });
+        let releaseSet!: () => void;
+        const setGate = new Promise<void>((resolve) => {
+            releaseSet = resolve;
+        });
+        const mockState = {
+            get: sinon.stub().callsFake(async () => stored),
+            set: sinon.stub().callsFake(async (_key: string, value: { [key: string]: unknown }) => {
+                if (pauseNextSet) {
+                    pauseNextSet = false;
+                    setPausedResolve();
+                    await setGate;
+                }
+                if (value !== stored) {
+                    Object.keys(stored).forEach((k) => delete stored[k]);
+                    Object.assign(stored, value);
+                }
+            }),
+            clear: sinon.stub().resolves(),
+        };
+        sinon
+            .stub(persistentState, 'getWorkspacePersistentState')
+            .resolves(mockState as unknown as persistentState.PersistentState);
+
+        // Seed the automatic pick, as a previous automatic selection would have.
+        await sysCache.setSystemEnvForWorkspace(projectUri.fsPath, older.environmentPath.fsPath, false);
+        const manager = createManager([projectUri, otherUri]);
+        await manager.initialize();
+        assert.strictEqual(await manager.get(projectUri), other);
+
+        // The stale automatic entry was dropped by initialization, so seed it again for the refresh.
+        await sysCache.setSystemEnvForWorkspace(projectUri.fsPath, older.environmentPath.fsPath, false);
+
+        // The refresh deletes the stale automatic entry, which queues behind the paused
+        // write; the gate tells the test the refresh has read the old automatic pick and
+        // reached that deletion. With the fix the refresh instead skips the project and
+        // completes without deleting anything, so the race resolves either way.
+        let deleteCalledResolve!: () => void;
+        const deleteCalled = new Promise<void>((resolve) => {
+            deleteCalledResolve = resolve;
+        });
+        sinon.stub(sysCache, 'setSystemEnvForWorkspaceIfUnchanged').callsFake(async (...args: unknown[]) => {
+            deleteCalledResolve();
+            return realSetSystemEnvForWorkspaceIfUnchanged(
+                ...(args as Parameters<typeof realSetSystemEnvForWorkspaceIfUnchanged>),
+            );
+        });
+
+        // Pause another workspace's selection inside its persistence write: it holds
+        // the storage queue, so the explicit selection below is started but its
+        // write has not run yet, and storage still holds the automatic pick.
+        pauseNextSet = true;
+        const otherSetting = manager.set(otherUri, other, undefined, { explicit: true });
+        await setPaused;
+
+        // The explicit selection updates memory and bumps the revision, but its
+        // write queues behind the paused one, so a refresh starting now snapshots
+        // the bumped revision and reads the old automatic pick.
+        const setting = manager.set(projectUri, older, undefined, { explicit: true });
+
+        const refreshing = manager.refresh(undefined);
+        await Promise.race([deleteCalled, refreshing]);
+        releaseSet();
+        await otherSetting;
+        await setting;
+        await refreshing;
+
+        assert.strictEqual(await manager.get(projectUri), older);
         assert.deepStrictEqual(await sysCache.getSystemEnvSelectionForWorkspace(projectUri.fsPath), {
             path: older.environmentPath.fsPath,
             explicit: true,
