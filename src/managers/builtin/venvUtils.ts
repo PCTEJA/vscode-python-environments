@@ -202,10 +202,16 @@ async function readPersistedVenvSelection(fsPath: string): Promise<VenvWorkspace
     );
     const selection = toVenvWorkspaceSelection(data?.[fsPath]);
     if (selection && !(await fsapi.pathExists(selection.path))) {
-        await setVenvForWorkspaceIfUnchanged(fsPath, selection, undefined);
-        return undefined;
+        // Only report the entry as gone when the cleanup actually deleted it: the
+        // entry may have been replaced while the existence check was running.
+        if (await setVenvForWorkspaceIfUnchanged(fsPath, selection, undefined)) {
+            return undefined;
+        }
     }
-    return selection;
+    // Re-read from the live object rather than returning the snapshot taken before
+    // the existence check: a selection saved while the check was running is the
+    // current one, and the snapshot would wrongly report the old pick.
+    return toVenvWorkspaceSelection(data?.[fsPath]);
 }
 
 /**

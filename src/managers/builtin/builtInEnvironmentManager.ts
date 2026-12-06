@@ -673,10 +673,14 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
             // entry still being the one the guard read, so a selection saved while the
             // guard was reading is neither overwritten in storage nor displaced in memory.
             // The in-memory selection only changes once the write has landed, and only
-            // when the stored pick is still the one just written: a selection saved while
-            // the write was in flight wins, so the write's success alone does not make
-            // this selection current. The re-read and the memory update run in the same
-            // synchronous block, so no writer can land between them.
+            // when the stored pick is still the one just written and no selection has
+            // been made since this operation started: a selection saved while the write
+            // was in flight wins, so the write's success alone does not make this
+            // selection current. The revision and the stored pick are re-checked in the
+            // same synchronous block as the memory update, so no writer can land
+            // between the checks and the update.
+            const revisionKey = normalizePath(pw.uri.fsPath);
+            const revision = this.projectSelectionRevisions.get(revisionKey);
             if (environment && options?.explicit === false) {
                 const saved = await getPersistedVenvSelectionForWorkspace(pw.uri.fsPath);
                 if (saved?.explicit) {
@@ -693,6 +697,9 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                 }
                 const current = await getPersistedVenvSelectionForWorkspace(pw.uri.fsPath);
                 if (!current || normalizePath(current.path) !== normalizePath(environment.environmentPath.fsPath)) {
+                    return;
+                }
+                if (this.projectSelectionRevisions.get(revisionKey) !== revision) {
                     return;
                 }
             }
@@ -725,13 +732,16 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
             // skipping the write would leave it unsaved once it is deactivated. The batch
             // write is conditional on each entry still being the one the guard read, so a
             // selection saved while the guard was reading is neither overwritten in storage
-            // nor displaced in memory. The in-memory selection only changes for the
-            // workspaces the write actually landed for, and only when the stored pick is
-            // still the one just written: a selection saved while the write was in flight
-            // wins. The re-read and the memory update run in the same synchronous block,
-            // so no writer can land between them.
-            let written = projects.map((p) => p.uri.fsPath);
+            // nor displaced in memory. Each project is validated and updated in turn: the
+            // stored pick and the selection revision are re-checked immediately before
+            // that project's memory update, in the same synchronous block as the update,
+            // so a selection saved while another project's read was pending does not get
+            // displaced, and no stale change event is emitted for it.
             if (environment && options?.explicit === false) {
+                const revisions = new Map<string, number | undefined>();
+                projects.forEach((p) => {
+                    revisions.set(p.uri.fsPath, this.projectSelectionRevisions.get(normalizePath(p.uri.fsPath)));
+                });
                 const expected = new Map<string, { path: string; explicit: boolean } | undefined>();
                 const writable: PythonProject[] = [];
                 for (const p of projects) {
@@ -741,43 +751,49 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                         expected.set(p.uri.fsPath, saved);
                     }
                 }
-                written = await setVenvForWorkspacesIfUnchanged(
+                const written = await setVenvForWorkspacesIfUnchanged(
                     writable.map((p) => p.uri.fsPath),
                     expected,
                     environment.environmentPath.fsPath,
                     false,
                 );
+                const writtenSet = new Set(written);
                 const writtenPath = normalizePath(environment.environmentPath.fsPath);
-                const stillCurrent: string[] = [];
-                for (const fsPath of written) {
-                    const current = await getPersistedVenvSelectionForWorkspace(fsPath);
-                    if (current && normalizePath(current.path) === writtenPath) {
-                        stillCurrent.push(fsPath);
+                for (const p of projects) {
+                    if (!writtenSet.has(p.uri.fsPath)) {
+                        continue;
+                    }
+                    const current = await getPersistedVenvSelectionForWorkspace(p.uri.fsPath);
+                    if (!current || normalizePath(current.path) !== writtenPath) {
+                        continue;
+                    }
+                    if (
+                        this.projectSelectionRevisions.get(normalizePath(p.uri.fsPath)) !==
+                        revisions.get(p.uri.fsPath)
+                    ) {
+                        continue;
+                    }
+                    const b = this.setProjectSelection(p.uri.fsPath, environment);
+                    if (b?.envId.id !== environment?.envId.id) {
+                        this._onDidChangeEnvironment.fire({ uri: p.uri, old: b, new: environment });
                     }
                 }
-                written = stillCurrent;
+                return;
             }
 
-            const writtenSet = new Set(written);
             const before: Map<string, PythonEnvironment | undefined> = new Map();
             projects.forEach((p) => {
-                if (writtenSet.has(p.uri.fsPath)) {
-                    before.set(p.uri.fsPath, this.setProjectSelection(p.uri.fsPath, environment));
-                }
+                before.set(p.uri.fsPath, this.setProjectSelection(p.uri.fsPath, environment));
             });
-            if (!(environment && options?.explicit === false) && written.length > 0) {
-                // An automatic write was already persisted above.
+            if (projects.length > 0) {
                 await setVenvForWorkspaces(
-                    written,
+                    projects.map((p) => p.uri.fsPath),
                     environment?.environmentPath.fsPath,
                     options?.explicit ?? true,
                 );
             }
 
             projects.forEach((p) => {
-                if (!writtenSet.has(p.uri.fsPath)) {
-                    return;
-                }
                 const b = before.get(p.uri.fsPath);
                 if (b?.envId.id !== environment?.envId.id) {
                     this._onDidChangeEnvironment.fire({ uri: p.uri, old: b, new: environment });
