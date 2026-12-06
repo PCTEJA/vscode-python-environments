@@ -192,10 +192,26 @@ async function readPersistedVenvSelection(fsPath: string): Promise<VenvWorkspace
     );
     const selection = toVenvWorkspaceSelection(data?.[fsPath]);
     if (selection && !(await fsapi.pathExists(selection.path))) {
-        await setVenvForWorkspace(fsPath, undefined);
+        await setVenvForWorkspaceIfUnchanged(fsPath, selection, undefined);
         return undefined;
     }
     return selection;
+}
+
+/**
+ * The persisted per-workspace selection, without the VIRTUAL_ENV fallback that
+ * {@link getVenvSelectionForWorkspace} applies. Callers that decide whether a
+ * saved selection already exists must use this: an activated environment reads
+ * back as explicit even when nothing was ever persisted.
+ */
+export async function getPersistedVenvSelectionForWorkspace(
+    fsPath: string,
+): Promise<VenvWorkspaceSelection | undefined> {
+    try {
+        return await readPersistedVenvSelection(fsPath);
+    } catch {
+        return undefined;
+    }
 }
 
 export async function getVenvSelectionForWorkspace(fsPath: string): Promise<VenvWorkspaceSelection | undefined> {
@@ -287,6 +303,45 @@ export async function setVenvForWorkspaces(
         }
     });
     await state.set(VENV_WORKSPACE_KEY, data);
+}
+
+/**
+ * Writes the saved selection only when the stored entry still matches the expected one.
+ * The comparison and the mutation happen in the same synchronous block after the state
+ * read, so a selection saved concurrently is never silently overwritten or deleted:
+ * a concurrent write either lands before the read, and the check fails, or after this
+ * write, and it wins. Returns true when the write happened.
+ */
+export async function setVenvForWorkspaceIfUnchanged(
+    fsPath: string,
+    expected: VenvWorkspaceSelection,
+    envPath: string | undefined,
+    explicit = true,
+): Promise<boolean> {
+    const state = await getWorkspacePersistentState();
+    const data: { [key: string]: PersistedVenvWorkspaceSelection } = (await state.get(VENV_WORKSPACE_KEY)) ?? {};
+    const current = toVenvWorkspaceSelection(data[fsPath]);
+    if (
+        !current ||
+        normalizePath(current.path) !== normalizePath(expected.path) ||
+        current.explicit !== expected.explicit
+    ) {
+        return false;
+    }
+    if (envPath) {
+        // As in setVenvForWorkspace, an activated environment stays explicit.
+        if (!explicit && process.env.VIRTUAL_ENV) {
+            const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
+            if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+                explicit = true;
+            }
+        }
+        data[fsPath] = { path: envPath, explicit };
+    } else {
+        delete data[fsPath];
+    }
+    await state.set(VENV_WORKSPACE_KEY, data);
+    return true;
 }
 
 export async function getVenvForGlobal(): Promise<string | undefined> {

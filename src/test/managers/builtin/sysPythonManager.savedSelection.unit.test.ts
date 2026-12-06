@@ -82,14 +82,21 @@ suite('SysPythonManager saved selections', () => {
             path: older.environmentPath.fsPath,
             explicit: false,
         });
-        const setWorkspace = sinon.stub(sysCache, 'setSystemEnvForWorkspace').resolves();
+        const deleteWorkspaceIfUnchanged = sinon
+            .stub(sysCache, 'setSystemEnvForWorkspaceIfUnchanged')
+            .resolves(true);
         const manager = createManager();
         await manager.initialize();
 
         assert.strictEqual(await manager.get(undefined), newer);
         assert.strictEqual(await manager.get(projectUri), newer);
         // The stale automatic entry is dropped, so the fast startup path does not resurrect it.
-        sinon.assert.calledWith(setWorkspace, projectUri.fsPath, undefined);
+        sinon.assert.calledWith(
+            deleteWorkspaceIfUnchanged,
+            projectUri.fsPath,
+            { path: older.environmentPath.fsPath, explicit: false },
+            undefined,
+        );
     });
 
     test('fires a selection-change event when a saved automatic pick gives way to the global interpreter', async () => {
@@ -102,7 +109,7 @@ suite('SysPythonManager saved selections', () => {
             path: older.environmentPath.fsPath,
             explicit: false,
         });
-        sinon.stub(sysCache, 'setSystemEnvForWorkspace').resolves();
+        sinon.stub(sysCache, 'setSystemEnvForWorkspaceIfUnchanged').resolves(true);
         const manager = createManager();
         const events: DidChangeEnvironmentEventArgs[] = [];
         manager.onDidChangeEnvironment((e) => events.push(e));
@@ -155,47 +162,112 @@ suite('SysPythonManager saved selections', () => {
         assert.strictEqual(await manager.get(projectUri), listed);
     });
 
-    test('does not let a refresh delete an explicit selection made while the refresh was reading', async () => {
+    test('does not let a refresh delete an explicit selection saved while persistence was reading', async () => {
         const older = makeEnv(path.resolve('python312', 'python.exe'), '3.12.14');
         const newer = makeEnv(path.resolve('python313', 'python.exe'), '3.13.15');
         (sysUtils.refreshPythons as sinon.SinonStub).resolves([older, newer]);
         (sysCache.getSystemEnvForGlobal as sinon.SinonStub).resolves(undefined);
-        (sysCache.getSystemEnvForWorkspace as sinon.SinonStub).resolves(older.environmentPath.fsPath);
-        const selectionStub = sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub;
-        selectionStub.resolves({ path: older.environmentPath.fsPath, explicit: false });
-        const setWorkspace = sinon.stub(sysCache, 'setSystemEnvForWorkspace').resolves();
+        // Run the real storage functions against an in-memory persistent state.
+        (sysCache.getSystemEnvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvSelectionForWorkspace(fsPath),
+        );
+        (sysCache.getSystemEnvForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+            realGetSystemEnvForWorkspace(fsPath),
+        );
+        const stored: { [key: string]: unknown } = {};
+        let getCount = 0;
+        let pauseOnGet: number | undefined;
+        let pausedReachedResolve!: () => void;
+        const pausedReached = new Promise<void>((resolve) => {
+            pausedReachedResolve = resolve;
+        });
+        let releasePaused!: () => void;
+        const pausedGate = new Promise<void>((resolve) => {
+            releasePaused = resolve;
+        });
+        const mockState = {
+            get: sinon.stub().callsFake(async () => {
+                getCount++;
+                if (pauseOnGet !== undefined && getCount === pauseOnGet) {
+                    pauseOnGet = undefined;
+                    pausedReachedResolve();
+                    await pausedGate;
+                }
+                return stored;
+            }),
+            set: sinon.stub().callsFake(async (_key: string, value: { [key: string]: unknown }) => {
+                if (value !== stored) {
+                    Object.keys(stored).forEach((k) => delete stored[k]);
+                    Object.assign(stored, value);
+                }
+            }),
+            clear: sinon.stub().resolves(),
+        };
+        sinon
+            .stub(persistentState, 'getWorkspacePersistentState')
+            .resolves(mockState as unknown as persistentState.PersistentState);
+
+        // Seed the automatic pick, as a previous automatic selection would have.
+        await sysCache.setSystemEnvForWorkspace(projectUri.fsPath, older.environmentPath.fsPath, false);
         const manager = createManager();
         await manager.initialize();
         assert.strictEqual(await manager.get(projectUri), newer);
 
-        // Pause the refresh at the saved-selection read.
-        let releaseRead!: () => void;
-        const readGate = new Promise<void>((resolve) => {
-            releaseRead = resolve;
-        });
-        let readReachedResolve!: () => void;
-        const readReached = new Promise<void>((resolve) => {
-            readReachedResolve = resolve;
-        });
-        selectionStub.callsFake(async () => {
-            readReachedResolve();
-            await readGate;
-            return { path: older.environmentPath.fsPath, explicit: false };
-        });
-        const callsBefore = setWorkspace.callCount;
+        // The stale automatic entry was dropped by initialization, so seed it again for the refresh.
+        await sysCache.setSystemEnvForWorkspace(projectUri.fsPath, older.environmentPath.fsPath, false);
 
+        // The refresh reads the saved automatic pick, then pauses inside the deletion's storage read.
+        pauseOnGet = getCount + 2;
         const refreshing = manager.refresh(undefined);
-        await readReached;
+        await pausedReached;
 
-        // The user explicitly selects the older interpreter while the refresh is paused.
+        // The user explicitly selects the older interpreter while persistence is paused.
         await manager.set(projectUri, older, undefined, { explicit: true });
-        releaseRead();
+        releasePaused();
         await refreshing;
 
         assert.strictEqual(await manager.get(projectUri), older);
-        const refreshWrites = setWorkspace.getCalls().slice(callsBefore);
-        assert.strictEqual(refreshWrites.length, 1, 'only the explicit user selection is written');
-        assert.deepStrictEqual(refreshWrites[0].args, [projectUri.fsPath, older.environmentPath.fsPath, true]);
+        assert.deepStrictEqual(await sysCache.getSystemEnvSelectionForWorkspace(projectUri.fsPath), {
+            path: older.environmentPath.fsPath,
+            explicit: true,
+        });
+    });
+
+    test('does not let alias resolution overwrite an explicit selection made while it was pending', async () => {
+        const manager = createManager();
+        await manager.initialize();
+        const [listed] = await manager.getEnvironments('all');
+        const newer = makeEnv(path.resolve('python314', 'python.exe'), '3.14.8');
+        sinon.stub(sysCache, 'setSystemEnvForWorkspace').resolves();
+        const resolve = sysUtils.resolveSystemPythonEnvironmentPath as sinon.SinonStub;
+        // The refresh resolves the global environment first, then the project one.
+        let resolveCount = 0;
+        let releaseResolve!: () => void;
+        const resolveGate = new Promise<void>((resolvePromise) => {
+            releaseResolve = resolvePromise;
+        });
+        let resolveReachedResolve!: () => void;
+        const resolveReached = new Promise<void>((resolvePromise) => {
+            resolveReachedResolve = resolvePromise;
+        });
+        resolve.callsFake(async () => {
+            resolveCount++;
+            if (resolveCount === 2) {
+                resolveReachedResolve();
+                await resolveGate;
+            }
+            return listed;
+        });
+
+        const refreshing = manager.refresh(undefined);
+        await resolveReached;
+
+        // The user explicitly selects a newer interpreter while resolution is pending.
+        await manager.set(projectUri, newer, undefined, { explicit: true });
+        releaseResolve();
+        await refreshing;
+
+        assert.strictEqual(await manager.get(projectUri), newer);
     });
 
     test('startup re-saving a recovered explicit pick does not downgrade it to automatic', async () => {

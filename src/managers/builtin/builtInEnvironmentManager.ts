@@ -66,6 +66,7 @@ import {
     getGlobalVenvLocation,
     getVenvForGlobal,
     getVenvForWorkspace,
+    getPersistedVenvSelectionForWorkspace,
     getVenvSelectionForWorkspace,
     quickCreateVenv,
     removeVenv,
@@ -73,6 +74,7 @@ import {
     selectEnvironmentBackend,
     setVenvForGlobal,
     setVenvForWorkspace,
+    setVenvForWorkspaceIfUnchanged,
     setVenvForWorkspaces,
 } from './venvUtils';
 
@@ -664,9 +666,12 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
             const before = this.setProjectSelection(pw.uri.fsPath, environment);
             // An automatic write never overwrites an explicit saved selection, which may be
             // recorded under an alias path that differs from the resolved environment.
+            // The persisted selection is read without the VIRTUAL_ENV fallback: an activated
+            // environment reads back as explicit even when nothing was ever persisted, and
+            // skipping the write would leave it unsaved once it is deactivated.
             let skipPersist = false;
             if (environment && options?.explicit === false) {
-                const saved = await getVenvSelectionForWorkspace(pw.uri.fsPath);
+                const saved = await getPersistedVenvSelectionForWorkspace(pw.uri.fsPath);
                 skipPersist = saved?.explicit ?? false;
             }
             if (!skipPersist) {
@@ -699,7 +704,7 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
             if (environment && options?.explicit === false) {
                 writable = [];
                 for (const p of projects) {
-                    const saved = await getVenvSelectionForWorkspace(p.uri.fsPath);
+                    const saved = await getPersistedVenvSelectionForWorkspace(p.uri.fsPath);
                     if (!saved?.explicit) {
                         writable.push(p);
                     }
@@ -927,21 +932,23 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                 if (found) {
                     this.fsPathToEnv.set(normalizedPath, found);
                     // A discovery replacement also replaces the saved pick, so the fast startup
-                    // path does not resurrect the old one. Only write when the saved pick is
-                    // still the automatic one this refresh based its decision on, so a
-                    // concurrent explicit choice is never overwritten. The revision check
-                    // covers a selection made while the re-read was in flight.
-                    if (saved && !saved.explicit) {
-                        const current = await getVenvSelectionForWorkspace(originalPath);
-                        if (
-                            current &&
-                            !current.explicit &&
-                            normalizePath(current.path) === normalizePath(saved.path) &&
-                            normalizePath(found.environmentPath.fsPath) !== normalizePath(saved.path) &&
-                            isCurrent(normalizedPath)
-                        ) {
-                            await setVenvForWorkspace(originalPath, found.environmentPath.fsPath, false);
-                        }
+                    // path does not resurrect the old one. The write is conditional on the saved
+                    // pick still being the automatic one this refresh based its decision on, so a
+                    // concurrent explicit choice is never overwritten; the check runs inside the
+                    // storage operation, next to the mutation. The revision check covers a
+                    // selection made while this iteration was running.
+                    if (
+                        saved &&
+                        !saved.explicit &&
+                        normalizePath(found.environmentPath.fsPath) !== normalizePath(saved.path) &&
+                        isCurrent(normalizedPath)
+                    ) {
+                        await setVenvForWorkspaceIfUnchanged(
+                            originalPath,
+                            saved,
+                            found.environmentPath.fsPath,
+                            false,
+                        );
                     }
                     // A venv created in the project after the last refresh replaces the global fallback
                     // that get() returned so far, so consumers have to be notified.

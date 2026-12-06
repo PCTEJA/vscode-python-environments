@@ -116,6 +116,38 @@ export async function setSystemEnvForWorkspaces(
 }
 
 /**
+ * Writes the saved selection only when the stored entry still matches the expected one.
+ * The comparison and the mutation happen in the same synchronous block after the state
+ * read, so a selection saved concurrently is never silently overwritten or deleted:
+ * a concurrent write either lands before the read, and the check fails, or after this
+ * write, and it wins. Returns true when the write happened.
+ */
+export async function setSystemEnvForWorkspaceIfUnchanged(
+    fsPath: string,
+    expected: SystemWorkspaceSelection,
+    envPath: string | undefined,
+    explicit = true,
+): Promise<boolean> {
+    const state = await getWorkspacePersistentState();
+    const data: { [key: string]: PersistedSystemWorkspaceSelection } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
+    const current = toSystemWorkspaceSelection(data[fsPath]);
+    if (
+        !current ||
+        normalizePath(current.path) !== normalizePath(expected.path) ||
+        current.explicit !== expected.explicit
+    ) {
+        return false;
+    }
+    if (envPath) {
+        data[fsPath] = { path: envPath, explicit };
+    } else {
+        delete data[fsPath];
+    }
+    await state.set(SYSTEM_WORKSPACE_KEY, data);
+    return true;
+}
+
+/**
  * Returns the cached path of the discovered global system Python.
  *
  * Reads from `globalState` first and falls back to the `workspaceState`

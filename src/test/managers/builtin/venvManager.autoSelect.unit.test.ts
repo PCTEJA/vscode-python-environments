@@ -27,6 +27,7 @@ import { createMockPythonEnvironment } from '../../mocks/pythonEnvironment';
 // Captured before setup() stubs them, so tests can delegate back to the real storage functions.
 const realGetVenvSelectionForWorkspace = venvUtils.getVenvSelectionForWorkspace;
 const realGetVenvForWorkspace = venvUtils.getVenvForWorkspace;
+const realGetPersistedVenvSelectionForWorkspace = venvUtils.getPersistedVenvSelectionForWorkspace;
 
 suite('VenvManager auto-selection for a project', () => {
     const projectUri = Uri.file(path.resolve('workspace', 'project'));
@@ -88,6 +89,7 @@ suite('VenvManager auto-selection for a project', () => {
         sinon.stub(windowApis, 'withProgress').callsFake(async (_options, task) => task({} as never, {} as never));
         sinon.stub(venvUtils, 'getVenvForWorkspace').resolves(undefined);
         sinon.stub(venvUtils, 'getVenvSelectionForWorkspace').resolves(undefined);
+        sinon.stub(venvUtils, 'getPersistedVenvSelectionForWorkspace').resolves(undefined);
         sinon.stub(venvUtils, 'getVenvForGlobal').resolves(undefined);
     });
 
@@ -188,7 +190,7 @@ suite('VenvManager auto-selection for a project', () => {
             explicit: false,
         });
         const find = sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv]);
-        const setWorkspace = sinon.stub(venvUtils, 'setVenvForWorkspace').resolves();
+        const setWorkspaceIfUnchanged = sinon.stub(venvUtils, 'setVenvForWorkspaceIfUnchanged').resolves(true);
         const manager = await createManager();
         const events: DidChangeEnvironmentEventArgs[] = [];
         manager.onDidChangeEnvironment((e) => events.push(e));
@@ -203,8 +205,9 @@ suite('VenvManager auto-selection for a project', () => {
         assert.strictEqual(events[0].new?.envId.id, rootVenv.envId.id);
         // The replacement is persisted, so the fast startup path does not resurrect the old pick.
         sinon.assert.calledWith(
-            setWorkspace,
+            setWorkspaceIfUnchanged,
             projectUri.fsPath,
+            { path: toolsVenv.environmentPath.fsPath, explicit: false },
             rootVenv.environmentPath.fsPath,
             false,
         );
@@ -261,6 +264,10 @@ suite('VenvManager auto-selection for a project', () => {
                 path: toolsVenv.environmentPath.fsPath,
                 explicit: true,
             });
+            (venvUtils.getPersistedVenvSelectionForWorkspace as sinon.SinonStub).resolves({
+                path: toolsVenv.environmentPath.fsPath,
+                explicit: true,
+            });
             sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv]);
             const setWorkspace = sinon.stub(venvUtils, 'setVenvForWorkspace').resolves();
             const manager = await createManager();
@@ -277,66 +284,84 @@ suite('VenvManager auto-selection for a project', () => {
         }
     });
 
-    test('does not let a discovery replacement overwrite an explicit selection made during the refresh', async () => {
+    test('does not let a discovery replacement overwrite an explicit selection saved while persistence was reading', async () => {
         const originalVirtualEnv = process.env.VIRTUAL_ENV;
         delete process.env.VIRTUAL_ENV;
         try {
             const toolsVenv = makeVenv(venvIn('tools'), '3.13.15');
             const rootVenv = makeVenv(venvIn(), '3.14.8');
-            (venvUtils.getVenvForWorkspace as sinon.SinonStub).resolves(toolsVenv.environmentPath.fsPath);
-            const selectionStub = venvUtils.getVenvSelectionForWorkspace as sinon.SinonStub;
-            selectionStub.resolves({ path: toolsVenv.environmentPath.fsPath, explicit: false });
+            // Run the real storage functions against an in-memory persistent state.
+            (venvUtils.getVenvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+                realGetVenvSelectionForWorkspace(fsPath),
+            );
+            (venvUtils.getVenvForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+                realGetVenvForWorkspace(fsPath),
+            );
+            (venvUtils.getPersistedVenvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+                realGetPersistedVenvSelectionForWorkspace(fsPath),
+            );
+            const stored: { [key: string]: unknown } = {};
+            let getCount = 0;
+            let pauseOnGet: number | undefined;
+            let pausedReachedResolve!: () => void;
+            const pausedReached = new Promise<void>((resolve) => {
+                pausedReachedResolve = resolve;
+            });
+            let releasePaused!: () => void;
+            const pausedGate = new Promise<void>((resolve) => {
+                releasePaused = resolve;
+            });
+            const mockState = {
+                get: sinon.stub().callsFake(async () => {
+                    getCount++;
+                    if (pauseOnGet !== undefined && getCount === pauseOnGet) {
+                        pauseOnGet = undefined;
+                        pausedReachedResolve();
+                        await pausedGate;
+                    }
+                    return stored;
+                }),
+                set: sinon.stub().callsFake(async (_key: string, value: { [key: string]: unknown }) => {
+                    if (value !== stored) {
+                        Object.keys(stored).forEach((k) => delete stored[k]);
+                        Object.assign(stored, value);
+                    }
+                }),
+                clear: sinon.stub().resolves(),
+            };
+            sinon
+                .stub(persistentState, 'getWorkspacePersistentState')
+                .resolves(mockState as unknown as persistentState.PersistentState);
+            await fse.ensureFile(toolsVenv.environmentPath.fsPath);
             const find = sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv]);
-            const setWorkspace = sinon.stub(venvUtils, 'setVenvForWorkspace').resolves();
+
+            // Seed the automatic pick, as a previous automatic selection would have.
+            await venvUtils.setVenvForWorkspace(projectUri.fsPath, toolsVenv.environmentPath.fsPath, false);
             const manager = await createManager();
+            assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
 
-            // Pause the refresh at the re-read that guards the replacement write.
-            let readCount = 0;
-            let releaseReread!: () => void;
-            const rereadGate = new Promise<void>((resolve) => {
-                releaseReread = resolve;
-            });
-            let rereadReachedResolve!: () => void;
-            const rereadReached = new Promise<void>((resolve) => {
-                rereadReachedResolve = resolve;
-            });
-            selectionStub.callsFake(async () => {
-                readCount++;
-                if (readCount === 2) {
-                    rereadReachedResolve();
-                    await rereadGate;
-                }
-                return { path: toolsVenv.environmentPath.fsPath, explicit: false };
-            });
+            // The refresh discovers the project's own .venv; pause its replacement write
+            // inside the storage read, after the loop-top selection read.
             find.resolves([toolsVenv, rootVenv]);
-            const events: DidChangeEnvironmentEventArgs[] = [];
-            manager.onDidChangeEnvironment((e) => events.push(e));
-            const callsBefore = setWorkspace.callCount;
-
+            pauseOnGet = getCount + 2;
             const refreshing = manager.refresh(undefined);
-            await rereadReached;
+            await pausedReached;
 
-            // The user explicitly selects the nested environment while the refresh is paused.
+            // The user explicitly selects the nested environment while persistence is paused.
             await manager.set(projectUri, toolsVenv, undefined, { explicit: true });
-            releaseReread();
+            releasePaused();
             await refreshing;
 
             assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
-            const refreshWrites = setWorkspace.getCalls().slice(callsBefore);
-            assert.strictEqual(refreshWrites.length, 1, 'only the explicit user selection is written');
-            assert.deepStrictEqual(refreshWrites[0].args, [
-                projectUri.fsPath,
-                toolsVenv.environmentPath.fsPath,
-                true,
-            ]);
-            assert.ok(
-                events.every((e) => e.new?.envId.id !== rootVenv.envId.id),
-                'the refresh must not publish the replacement',
-            );
+            assert.deepStrictEqual(await venvUtils.getVenvSelectionForWorkspace(projectUri.fsPath), {
+                path: toolsVenv.environmentPath.fsPath,
+                explicit: true,
+            });
         } finally {
             if (originalVirtualEnv !== undefined) {
                 process.env.VIRTUAL_ENV = originalVirtualEnv;
             }
+            await fse.remove(path.resolve('workspace'));
         }
     });
 
@@ -352,6 +377,9 @@ suite('VenvManager auto-selection for a project', () => {
             );
             (venvUtils.getVenvForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
                 realGetVenvForWorkspace(fsPath),
+            );
+            (venvUtils.getPersistedVenvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+                realGetPersistedVenvSelectionForWorkspace(fsPath),
             );
             const stored: { [key: string]: unknown } = {};
             const mockState = {
@@ -393,6 +421,123 @@ suite('VenvManager auto-selection for a project', () => {
                 process.env.VIRTUAL_ENV = originalVirtualEnv;
             }
             await fse.remove(path.resolve('workspace'));
+        }
+    });
+
+    test('persists an activated environment as explicit when nothing was saved yet', async () => {
+        const toolsVenv = makeVenv(venvIn('tools'), '3.13.15');
+        const originalVirtualEnv = process.env.VIRTUAL_ENV;
+        process.env.VIRTUAL_ENV = venvIn('tools');
+        try {
+            // Run the real storage functions against an in-memory persistent state.
+            (venvUtils.getVenvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+                realGetVenvSelectionForWorkspace(fsPath),
+            );
+            (venvUtils.getVenvForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+                realGetVenvForWorkspace(fsPath),
+            );
+            (venvUtils.getPersistedVenvSelectionForWorkspace as sinon.SinonStub).callsFake((fsPath: string) =>
+                realGetPersistedVenvSelectionForWorkspace(fsPath),
+            );
+            const stored: { [key: string]: unknown } = {};
+            const mockState = {
+                get: sinon.stub().callsFake(async () => stored),
+                set: sinon.stub().callsFake(async (_key: string, value: { [key: string]: unknown }) => {
+                    if (value !== stored) {
+                        Object.keys(stored).forEach((k) => delete stored[k]);
+                        Object.assign(stored, value);
+                    }
+                }),
+                clear: sinon.stub().resolves(),
+            };
+            sinon
+                .stub(persistentState, 'getWorkspacePersistentState')
+                .resolves(mockState as unknown as persistentState.PersistentState);
+            await fse.ensureFile(toolsVenv.environmentPath.fsPath);
+            sinon.stub(venvUtils, 'findVirtualEnvironments').resolves([toolsVenv]);
+            sinon.stub(venvUtils, 'resolveVenvPythonEnvironmentPath').resolves(toolsVenv);
+            const manager = await createManager();
+
+            assert.strictEqual((await manager.get(projectUri))?.envId.id, toolsVenv.envId.id);
+
+            // Startup re-saves the activated pick as automatic.
+            await manager.set(projectUri, toolsVenv, undefined, { explicit: false });
+
+            // The activated pick is persisted as explicit, so it survives deactivation.
+            delete process.env.VIRTUAL_ENV;
+            assert.deepStrictEqual(await venvUtils.getVenvSelectionForWorkspace(projectUri.fsPath), {
+                path: toolsVenv.environmentPath.fsPath,
+                explicit: true,
+            });
+        } finally {
+            if (originalVirtualEnv !== undefined) {
+                process.env.VIRTUAL_ENV = originalVirtualEnv;
+            } else {
+                delete process.env.VIRTUAL_ENV;
+            }
+            await fse.remove(path.resolve('workspace'));
+        }
+    });
+
+    test('writes activated and unsaved projects but skips projects with a saved explicit pick', async () => {
+        const originalVirtualEnv = process.env.VIRTUAL_ENV;
+        try {
+            const firstUri = Uri.file(path.resolve('workspace', 'first'));
+            const secondUri = Uri.file(path.resolve('workspace', 'second'));
+            const firstVenv = makeVenv(Uri.file(path.join(firstUri.fsPath, '.venv')).fsPath, '3.13.15');
+            const secondVenv = makeVenv(Uri.file(path.join(secondUri.fsPath, '.venv')).fsPath, '3.13.15');
+            process.env.VIRTUAL_ENV = Uri.file(path.join(firstUri.fsPath, '.venv')).fsPath;
+            const firstProject = { name: 'first', uri: firstUri } as PythonProject;
+            const secondProject = { name: 'second', uri: secondUri } as PythonProject;
+            const api = {
+                getPythonProject: (uri: Uri) => {
+                    const p = normalizePath(uri.fsPath);
+                    if (p === normalizePath(firstUri.fsPath) || p.startsWith(`${normalizePath(firstUri.fsPath)}/`)) {
+                        return firstProject;
+                    }
+                    if (
+                        p === normalizePath(secondUri.fsPath) ||
+                        p.startsWith(`${normalizePath(secondUri.fsPath)}/`)
+                    ) {
+                        return secondProject;
+                    }
+                    return undefined;
+                },
+                getPythonProjects: () => [firstProject, secondProject],
+            } as unknown as PythonEnvironmentApi;
+            const log = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() } as unknown as LogOutputChannel;
+            const manager = new BuiltInEnvironmentManager(
+                {} as NativePythonFinder,
+                api,
+                { getEnvironments: sinon.stub().resolves([]) } as unknown as EnvironmentManager,
+                log,
+                new VenvEnvironmentManager(),
+                new UvEnvironmentManager(),
+            );
+            (venvUtils.getPersistedVenvSelectionForWorkspace as sinon.SinonStub).callsFake(async (fsPath: string) => {
+                if (normalizePath(fsPath) === normalizePath(secondUri.fsPath)) {
+                    return { path: secondVenv.environmentPath.fsPath, explicit: true };
+                }
+                return undefined;
+            });
+            const setWorkspace = sinon.stub(venvUtils, 'setVenvForWorkspace').resolves();
+            const setWorkspaces = sinon.stub(venvUtils, 'setVenvForWorkspaces').resolves();
+
+            await manager.set([firstUri, secondUri], firstVenv, undefined, { explicit: false });
+
+            sinon.assert.calledOnceWithExactly(
+                setWorkspaces,
+                [firstUri.fsPath],
+                firstVenv.environmentPath.fsPath,
+                false,
+            );
+            sinon.assert.notCalled(setWorkspace);
+        } finally {
+            if (originalVirtualEnv !== undefined) {
+                process.env.VIRTUAL_ENV = originalVirtualEnv;
+            } else {
+                delete process.env.VIRTUAL_ENV;
+            }
         }
     });
 

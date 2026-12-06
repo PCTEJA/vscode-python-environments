@@ -37,6 +37,7 @@ import {
     getSystemEnvSelectionForWorkspace,
     setSystemEnvForGlobal,
     setSystemEnvForWorkspace,
+    setSystemEnvForWorkspaceIfUnchanged,
     setSystemEnvForWorkspaces,
 } from './cache';
 import {
@@ -649,6 +650,10 @@ export class SysPythonManager implements EnvironmentManager {
                     // If not found, resolve the path.
                     const resolved = await resolveSystemPythonEnvironmentPath(env, this.nativeFinder, this.api, this);
 
+                    // A selection made while resolution was pending wins over the stale result.
+                    if (!isCurrent(normalizedPath)) {
+                        continue;
+                    }
                     if (resolved) {
                         this.fsPathToEnv.set(normalizedPath, this.trackResolvedEnvironment(resolved));
                     } else {
@@ -658,9 +663,11 @@ export class SysPythonManager implements EnvironmentManager {
             } else if (saved) {
                 // The saved pick was automatic, so it does not pin the selection and the
                 // project falls back to the global interpreter. Drop the stale entry so
-                // the fast startup path does not resurrect it. The revision check above
-                // covers a selection made while the saved entry was being read.
-                await setSystemEnvForWorkspace(originalPath, undefined);
+                // the fast startup path does not resurrect it. The deletion is conditional
+                // on the entry still being the automatic one read above, so a selection
+                // saved concurrently is never deleted; the check runs inside the storage
+                // operation, next to the mutation.
+                await setSystemEnvForWorkspaceIfUnchanged(originalPath, saved, undefined);
             }
 
             const previous =
