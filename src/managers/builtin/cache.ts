@@ -78,27 +78,52 @@ export async function getSystemEnvForWorkspace(fsPath: string): Promise<string |
     return (await getSystemEnvSelectionForWorkspace(fsPath))?.path;
 }
 
+/**
+ * Runs workspace-selection writes to one storage key one at a time. Every writer reads the
+ * stored object, compares or mutates it, and writes it back, so two writers starting from an
+ * absent key would each allocate their own object and the last write would silently drop the
+ * other's entries. Serializing the whole read and write per key makes a concurrent write
+ * either land before this one, so the comparison sees it, or after it, so it wins.
+ */
+const workspaceWriteQueues = new Map<string, Promise<void>>();
+
+function runSerializedWorkspaceWrite<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = workspaceWriteQueues.get(key) ?? Promise.resolve();
+    const result = previous.then(task, task);
+    workspaceWriteQueues.set(
+        key,
+        result.then(
+            () => undefined,
+            () => undefined,
+        ),
+    );
+    return result;
+}
+
 export async function setSystemEnvForWorkspace(
     fsPath: string,
     envPath: string | undefined,
     explicit = true,
 ): Promise<void> {
-    const state = await getWorkspacePersistentState();
-    const data: { [key: string]: PersistedSystemWorkspaceSelection } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
-    if (envPath) {
-        // Never downgrade a saved explicit selection: startup re-saves the environment it
-        // recovered from the manager, and that environment may be an explicit user choice.
-        if (!explicit) {
-            const saved = toSystemWorkspaceSelection(data[fsPath]);
-            if (saved?.explicit && normalizePath(saved.path) === normalizePath(envPath)) {
-                explicit = true;
+    return runSerializedWorkspaceWrite(SYSTEM_WORKSPACE_KEY, async () => {
+        const state = await getWorkspacePersistentState();
+        const data: { [key: string]: PersistedSystemWorkspaceSelection } =
+            (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
+        if (envPath) {
+            // Never downgrade a saved explicit selection: startup re-saves the environment it
+            // recovered from the manager, and that environment may be an explicit user choice.
+            if (!explicit) {
+                const saved = toSystemWorkspaceSelection(data[fsPath]);
+                if (saved?.explicit && normalizePath(saved.path) === normalizePath(envPath)) {
+                    explicit = true;
+                }
             }
+            data[fsPath] = { path: envPath, explicit };
+        } else {
+            delete data[fsPath];
         }
-        data[fsPath] = { path: envPath, explicit };
-    } else {
-        delete data[fsPath];
-    }
-    await state.set(SYSTEM_WORKSPACE_KEY, data);
+        await state.set(SYSTEM_WORKSPACE_KEY, data);
+    });
 }
 
 export async function setSystemEnvForWorkspaces(
@@ -106,31 +131,34 @@ export async function setSystemEnvForWorkspaces(
     envPath: string | undefined,
     explicit = true,
 ): Promise<void> {
-    const state = await getWorkspacePersistentState();
-    const data: { [key: string]: PersistedSystemWorkspaceSelection } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
-    fsPath.forEach((s) => {
-        if (envPath) {
-            let flag = explicit;
-            if (!flag) {
-                const saved = toSystemWorkspaceSelection(data[s]);
-                if (saved?.explicit && normalizePath(saved.path) === normalizePath(envPath)) {
-                    flag = true;
+    return runSerializedWorkspaceWrite(SYSTEM_WORKSPACE_KEY, async () => {
+        const state = await getWorkspacePersistentState();
+        const data: { [key: string]: PersistedSystemWorkspaceSelection } =
+            (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
+        fsPath.forEach((s) => {
+            if (envPath) {
+                let flag = explicit;
+                if (!flag) {
+                    const saved = toSystemWorkspaceSelection(data[s]);
+                    if (saved?.explicit && normalizePath(saved.path) === normalizePath(envPath)) {
+                        flag = true;
+                    }
                 }
+                data[s] = { path: envPath, explicit: flag };
+            } else {
+                delete data[s];
             }
-            data[s] = { path: envPath, explicit: flag };
-        } else {
-            delete data[s];
-        }
+        });
+        await state.set(SYSTEM_WORKSPACE_KEY, data);
     });
-    await state.set(SYSTEM_WORKSPACE_KEY, data);
 }
 
 /**
  * Writes the saved selection only when the stored entry still matches the expected one.
- * The comparison and the mutation happen in the same synchronous block after the state
- * read, so a selection saved concurrently is never silently overwritten or deleted:
- * a concurrent write either lands before the read, and the check fails, or after this
- * write, and it wins. Returns true when the write happened.
+ * Writes to the key are serialized, and the comparison and the mutation happen in the same
+ * synchronous block after the state read, so a selection saved concurrently is never silently
+ * overwritten or deleted: a concurrent write either lands before this one, and the check
+ * fails, or after this write, and it wins. Returns true when the write happened.
  */
 export async function setSystemEnvForWorkspaceIfUnchanged(
     fsPath: string,
@@ -138,27 +166,30 @@ export async function setSystemEnvForWorkspaceIfUnchanged(
     envPath: string | undefined,
     explicit = true,
 ): Promise<boolean> {
-    const state = await getWorkspacePersistentState();
-    const data: { [key: string]: PersistedSystemWorkspaceSelection } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
-    const current = toSystemWorkspaceSelection(data[fsPath]);
-    if (!systemSelectionsEqual(current, expected)) {
-        return false;
-    }
-    if (envPath) {
-        data[fsPath] = { path: envPath, explicit };
-    } else {
-        delete data[fsPath];
-    }
-    await state.set(SYSTEM_WORKSPACE_KEY, data);
-    return true;
+    return runSerializedWorkspaceWrite(SYSTEM_WORKSPACE_KEY, async () => {
+        const state = await getWorkspacePersistentState();
+        const data: { [key: string]: PersistedSystemWorkspaceSelection } =
+            (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
+        const current = toSystemWorkspaceSelection(data[fsPath]);
+        if (!systemSelectionsEqual(current, expected)) {
+            return false;
+        }
+        if (envPath) {
+            data[fsPath] = { path: envPath, explicit };
+        } else {
+            delete data[fsPath];
+        }
+        await state.set(SYSTEM_WORKSPACE_KEY, data);
+        return true;
+    });
 }
 
 /**
  * Writes the saved selections for several workspaces, but only for the workspaces whose stored
- * entry still matches the expected one. The comparisons and the mutations happen in the same
- * synchronous block after the state read, so a selection saved concurrently is never silently
- * overwritten or deleted. Returns the fsPaths that were actually written, so callers only apply
- * the change in memory for those workspaces.
+ * entry still matches the expected one. Writes to the key are serialized, and the comparisons
+ * and the mutations happen in the same synchronous block after the state read, so a selection
+ * saved concurrently is never silently overwritten or deleted. Returns the fsPaths that were
+ * actually written, so callers only apply the change in memory for those workspaces.
  */
 export async function setSystemEnvForWorkspacesIfUnchanged(
     fsPaths: string[],
@@ -166,24 +197,27 @@ export async function setSystemEnvForWorkspacesIfUnchanged(
     envPath: string | undefined,
     explicit = true,
 ): Promise<string[]> {
-    const state = await getWorkspacePersistentState();
-    const data: { [key: string]: PersistedSystemWorkspaceSelection } = (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
-    const written: string[] = [];
-    for (const fsPath of fsPaths) {
-        if (!systemSelectionsEqual(toSystemWorkspaceSelection(data[fsPath]), expected.get(fsPath))) {
-            continue;
+    return runSerializedWorkspaceWrite(SYSTEM_WORKSPACE_KEY, async () => {
+        const state = await getWorkspacePersistentState();
+        const data: { [key: string]: PersistedSystemWorkspaceSelection } =
+            (await state.get(SYSTEM_WORKSPACE_KEY)) ?? {};
+        const written: string[] = [];
+        for (const fsPath of fsPaths) {
+            if (!systemSelectionsEqual(toSystemWorkspaceSelection(data[fsPath]), expected.get(fsPath))) {
+                continue;
+            }
+            if (envPath) {
+                data[fsPath] = { path: envPath, explicit };
+            } else {
+                delete data[fsPath];
+            }
+            written.push(fsPath);
         }
-        if (envPath) {
-            data[fsPath] = { path: envPath, explicit };
-        } else {
-            delete data[fsPath];
+        if (written.length > 0) {
+            await state.set(SYSTEM_WORKSPACE_KEY, data);
         }
-        written.push(fsPath);
-    }
-    if (written.length > 0) {
-        await state.set(SYSTEM_WORKSPACE_KEY, data);
-    }
-    return written;
+        return written;
+    });
 }
 
 /**

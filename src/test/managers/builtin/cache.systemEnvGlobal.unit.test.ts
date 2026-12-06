@@ -8,7 +8,9 @@ import {
     getSystemEnvSelectionForWorkspace,
     setSystemEnvForGlobal,
     setSystemEnvForWorkspace,
+    setSystemEnvForWorkspaceIfUnchanged,
     setSystemEnvForWorkspaces,
+    setSystemEnvForWorkspacesIfUnchanged,
     SYSTEM_GLOBAL_KEY,
     SYSTEM_WORKSPACE_KEY,
 } from '../../../managers/builtin/cache';
@@ -297,6 +299,85 @@ suite('builtin cache - system global env two-tier lookup', () => {
             assert.deepStrictEqual(await getSystemEnvSelectionForWorkspace('/workspace/project'), {
                 path: '/workspace/.venv',
                 explicit: false,
+            });
+        });
+
+        test('does not drop an explicit selection when two workspaces save from an absent key', async () => {
+            // A faithful per-key store: get returns undefined while the key is absent, and
+            // the same object once it is set, as a real Memento does. The suite mock returns
+            // one shared object for every key, which hides the absent-key race.
+            const keyed: { [key: string]: unknown } = {};
+            workspaceMock.get.callsFake(async (key: string) => keyed[key]);
+            workspaceMock.set.callsFake(async (key: string, value: unknown) => {
+                keyed[key] = value;
+            });
+
+            await Promise.all([
+                setSystemEnvForWorkspace('/workspace/first', '/workspace/.venv', true),
+                setSystemEnvForWorkspace('/workspace/second', '/workspace/.venv-other', true),
+            ]);
+
+            assert.deepStrictEqual(await getSystemEnvSelectionForWorkspace('/workspace/first'), {
+                path: '/workspace/.venv',
+                explicit: true,
+            });
+            assert.deepStrictEqual(await getSystemEnvSelectionForWorkspace('/workspace/second'), {
+                path: '/workspace/.venv-other',
+                explicit: true,
+            });
+        });
+
+        test('does not let a concurrent automatic write drop an explicit selection saved from an absent key', async () => {
+            const keyed: { [key: string]: unknown } = {};
+            workspaceMock.get.callsFake(async (key: string) => keyed[key]);
+            workspaceMock.set.callsFake(async (key: string, value: unknown) => {
+                keyed[key] = value;
+            });
+
+            const explicit = setSystemEnvForWorkspace('/workspace/project', '/workspace/.venv', true);
+            const automatic = setSystemEnvForWorkspaceIfUnchanged(
+                '/workspace/project',
+                undefined,
+                '/workspace/.venv-other',
+                false,
+            );
+            const [, written] = await Promise.all([explicit, automatic]);
+
+            assert.strictEqual(written, false);
+            assert.deepStrictEqual(await getSystemEnvSelectionForWorkspace('/workspace/project'), {
+                path: '/workspace/.venv',
+                explicit: true,
+            });
+        });
+
+        test('does not let a concurrent automatic batch write drop explicit selections saved from an absent key', async () => {
+            const keyed: { [key: string]: unknown } = {};
+            workspaceMock.get.callsFake(async (key: string) => keyed[key]);
+            workspaceMock.set.callsFake(async (key: string, value: unknown) => {
+                keyed[key] = value;
+            });
+
+            const first = setSystemEnvForWorkspace('/workspace/first', '/workspace/.venv', true);
+            const second = setSystemEnvForWorkspace('/workspace/second', '/workspace/.venv-other', true);
+            const automatic = setSystemEnvForWorkspacesIfUnchanged(
+                ['/workspace/first', '/workspace/second'],
+                new Map([
+                    ['/workspace/first', undefined],
+                    ['/workspace/second', undefined],
+                ]),
+                '/workspace/.venv-new',
+                false,
+            );
+            const [, , written] = await Promise.all([first, second, automatic]);
+
+            assert.deepStrictEqual(written, []);
+            assert.deepStrictEqual(await getSystemEnvSelectionForWorkspace('/workspace/first'), {
+                path: '/workspace/.venv',
+                explicit: true,
+            });
+            assert.deepStrictEqual(await getSystemEnvSelectionForWorkspace('/workspace/second'), {
+                path: '/workspace/.venv-other',
+                explicit: true,
             });
         });
     });

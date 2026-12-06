@@ -8,7 +8,9 @@ import {
     getVenvForWorkspace,
     getVenvSelectionForWorkspace,
     setVenvForWorkspace,
+    setVenvForWorkspaceIfUnchanged,
     setVenvForWorkspaces,
+    setVenvForWorkspacesIfUnchanged,
     VENV_WORKSPACE_KEY,
 } from '../../../managers/builtin/venvUtils';
 
@@ -483,6 +485,97 @@ suite('getVenvForWorkspace', () => {
         assert.deepStrictEqual(mockState.set.firstCall.args[1][workspacePath], {
             path: otherVenvPython,
             explicit: false,
+        });
+    });
+
+    test('does not drop an explicit selection when two workspaces save from an absent key', async () => {
+        const firstPath = path.join(tmpDir, 'projectA');
+        const secondPath = path.join(tmpDir, 'projectB');
+        const firstVenv = path.join(firstPath, '.venv');
+        const secondVenv = path.join(secondPath, '.venv');
+        await fse.ensureDir(firstVenv);
+        await fse.ensureDir(secondVenv);
+        // A faithful per-key store: get returns undefined while the key is absent, and
+        // the same object once it is set, as a real Memento does. The suite mock returns
+        // one shared object for every key, which hides the absent-key race.
+        const keyed: { [key: string]: unknown } = {};
+        mockState.get.callsFake(async (key: string) => keyed[key]);
+        mockState.set.callsFake(async (key: string, value: unknown) => {
+            keyed[key] = value;
+        });
+
+        await Promise.all([
+            setVenvForWorkspace(firstPath, firstVenv, true),
+            setVenvForWorkspace(secondPath, secondVenv, true),
+        ]);
+
+        assert.deepStrictEqual(await getVenvSelectionForWorkspace(firstPath), {
+            path: firstVenv,
+            explicit: true,
+        });
+        assert.deepStrictEqual(await getVenvSelectionForWorkspace(secondPath), {
+            path: secondVenv,
+            explicit: true,
+        });
+    });
+
+    test('does not let a concurrent automatic write drop an explicit selection saved from an absent key', async () => {
+        const workspacePath = path.join(tmpDir, 'projectA');
+        const explicitVenv = path.join(workspacePath, '.venv');
+        const autoVenv = path.join(workspacePath, 'tools', '.venv');
+        await fse.ensureDir(explicitVenv);
+        const keyed: { [key: string]: unknown } = {};
+        mockState.get.callsFake(async (key: string) => keyed[key]);
+        mockState.set.callsFake(async (key: string, value: unknown) => {
+            keyed[key] = value;
+        });
+
+        const explicit = setVenvForWorkspace(workspacePath, explicitVenv, true);
+        const automatic = setVenvForWorkspaceIfUnchanged(workspacePath, undefined, autoVenv, false);
+        const [, written] = await Promise.all([explicit, automatic]);
+
+        assert.strictEqual(written, false);
+        assert.deepStrictEqual(await getVenvSelectionForWorkspace(workspacePath), {
+            path: explicitVenv,
+            explicit: true,
+        });
+    });
+
+    test('does not let a concurrent automatic batch write drop explicit selections saved from an absent key', async () => {
+        const firstPath = path.join(tmpDir, 'projectA');
+        const secondPath = path.join(tmpDir, 'projectB');
+        const firstVenv = path.join(firstPath, '.venv');
+        const secondVenv = path.join(secondPath, '.venv');
+        const autoVenv = path.join(firstPath, 'tools', '.venv');
+        await fse.ensureDir(firstVenv);
+        await fse.ensureDir(secondVenv);
+        const keyed: { [key: string]: unknown } = {};
+        mockState.get.callsFake(async (key: string) => keyed[key]);
+        mockState.set.callsFake(async (key: string, value: unknown) => {
+            keyed[key] = value;
+        });
+
+        const first = setVenvForWorkspace(firstPath, firstVenv, true);
+        const second = setVenvForWorkspace(secondPath, secondVenv, true);
+        const automatic = setVenvForWorkspacesIfUnchanged(
+            [firstPath, secondPath],
+            new Map([
+                [firstPath, undefined],
+                [secondPath, undefined],
+            ]),
+            autoVenv,
+            false,
+        );
+        const [, , written] = await Promise.all([first, second, automatic]);
+
+        assert.deepStrictEqual(written, []);
+        assert.deepStrictEqual(await getVenvSelectionForWorkspace(firstPath), {
+            path: firstVenv,
+            explicit: true,
+        });
+        assert.deepStrictEqual(await getVenvSelectionForWorkspace(secondPath), {
+            path: secondVenv,
+            explicit: true,
         });
     });
 });

@@ -373,37 +373,49 @@ export class SysPythonManager implements EnvironmentManager {
                 `[SYS_SET] scope=${scope.fsPath}, project=${pw.uri.fsPath}, ` +
                     `normalizedKey=${normalizedPwPath}, env=${environment?.envId?.id ?? 'undefined'}`,
             );
-            // An automatic write never overwrites an explicit saved selection, which may be
-            // recorded under an alias path that differs from the resolved environment.
-            // The guard runs before anything changes in memory, and the write is conditional
-            // on the entry still being the one the guard read, so a selection saved while
-            // the guard was reading is neither overwritten in storage nor displaced in memory.
-            // The in-memory selection only changes once the write has landed, and only
-            // when the stored pick is still the one just written and no selection has
-            // been made since this operation started: a selection saved while the write
-            // was in flight wins, so the write's success alone does not make this
-            // selection current. The revision and the stored pick are re-checked in the
-            // same synchronous block as the memory update, so no writer can land
-            // between the checks and the update.
+            // An automatic write or clear never overwrites or deletes an explicit saved
+            // selection, which may be recorded under an alias path that differs from the
+            // resolved environment. The guard runs before anything changes in memory, and
+            // the write is conditional on the entry still being the one the guard read, so
+            // a selection saved while the guard was reading is neither overwritten in
+            // storage nor displaced in memory. The in-memory selection only changes once
+            // the write has landed, and only when the stored pick is still the one just
+            // written and no selection has been made since this operation started: a
+            // selection saved while the write was in flight wins, so the write's success
+            // alone does not make this selection current. The revision and the stored pick
+            // are re-checked in the same synchronous block as the memory update, so no
+            // writer can land between the checks and the update.
             const revisionKey = normalizePath(pw.uri.fsPath);
             const revision = this.projectSelectionRevisions.get(revisionKey);
-            if (environment && options?.explicit === false) {
+            if (options?.explicit === false) {
                 const saved = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
                 if (saved?.explicit) {
                     return;
                 }
-                const persisted = await setSystemEnvForWorkspaceIfUnchanged(
-                    pw.uri.fsPath,
-                    saved,
-                    environment.environmentPath.fsPath,
-                    false,
-                );
-                if (!persisted) {
-                    return;
-                }
-                const current = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
-                if (!current || normalizePath(current.path) !== normalizePath(environment.environmentPath.fsPath)) {
-                    return;
+                if (environment) {
+                    const persisted = await setSystemEnvForWorkspaceIfUnchanged(
+                        pw.uri.fsPath,
+                        saved,
+                        environment.environmentPath.fsPath,
+                        false,
+                    );
+                    if (!persisted) {
+                        return;
+                    }
+                    const current = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
+                    if (!current || normalizePath(current.path) !== normalizePath(environment.environmentPath.fsPath)) {
+                        return;
+                    }
+                } else {
+                    // A stale "no environment" result only removes a saved automatic pick.
+                    const cleared = await setSystemEnvForWorkspaceIfUnchanged(pw.uri.fsPath, saved, undefined);
+                    if (!cleared) {
+                        return;
+                    }
+                    const current = await getSystemEnvSelectionForWorkspace(pw.uri.fsPath);
+                    if (current) {
+                        return;
+                    }
                 }
                 if (this.projectSelectionRevisions.get(revisionKey) !== revision) {
                     return;
@@ -418,7 +430,7 @@ export class SysPythonManager implements EnvironmentManager {
                 normalizedPwPath,
                 (this.projectSelectionRevisions.get(normalizedPwPath) ?? 0) + 1,
             );
-            if (!(environment && options?.explicit === false)) {
+            if (options?.explicit !== false) {
                 // An automatic write was already persisted above.
                 await setSystemEnvForWorkspace(
                     pw.uri.fsPath,
@@ -438,16 +450,17 @@ export class SysPythonManager implements EnvironmentManager {
                     }
                 });
 
-            // An automatic write never overwrites an explicit saved selection, which may be
-            // recorded under an alias path that differs from the resolved environment.
-            // The batch write is conditional on each entry still being the one the guard
-            // read, so a selection saved while the guard was reading is neither overwritten
-            // in storage nor displaced in memory. Each project is validated and updated in
-            // turn: the stored pick and the selection revision are re-checked immediately
-            // before that project's memory update, in the same synchronous block as the
-            // update, so a selection saved while another project's read was pending does
-            // not get displaced, and no stale change event is emitted for it.
-            if (environment && options?.explicit === false) {
+            // An automatic write or clear never overwrites or deletes an explicit saved
+            // selection, which may be recorded under an alias path that differs from the
+            // resolved environment. The batch write is conditional on each entry still being
+            // the one the guard read, so a selection saved while the guard was reading is
+            // neither overwritten in storage nor displaced in memory. Each project is
+            // validated and updated in turn: the stored pick and the selection revision are
+            // re-checked immediately before that project's memory update, in the same
+            // synchronous block as the update, so a selection saved while another project's
+            // read was pending does not get displaced, and no stale change event is emitted
+            // for it.
+            if (options?.explicit === false) {
                 const revisions = new Map<string, number | undefined>();
                 projects.forEach((p) => {
                     revisions.set(p.uri.fsPath, this.projectSelectionRevisions.get(normalizePath(p.uri.fsPath)));
@@ -461,37 +474,72 @@ export class SysPythonManager implements EnvironmentManager {
                         expected.set(p.uri.fsPath, saved);
                     }
                 }
-                const written = await setSystemEnvForWorkspacesIfUnchanged(
-                    writable.map((p) => p.uri.fsPath),
-                    expected,
-                    environment.environmentPath.fsPath,
-                    false,
-                );
-                const writtenSet = new Set(written);
-                const writtenPath = normalizePath(environment.environmentPath.fsPath);
-                for (const p of projects) {
-                    if (!writtenSet.has(p.uri.fsPath)) {
-                        continue;
-                    }
-                    const current = await getSystemEnvSelectionForWorkspace(p.uri.fsPath);
-                    if (!current || normalizePath(current.path) !== writtenPath) {
-                        continue;
-                    }
-                    if (
-                        this.projectSelectionRevisions.get(normalizePath(p.uri.fsPath)) !==
-                        revisions.get(p.uri.fsPath)
-                    ) {
-                        continue;
-                    }
-                    const normalizedPath = normalizePath(p.uri.fsPath);
-                    const b = this.fsPathToEnv.get(normalizedPath);
-                    this.fsPathToEnv.set(normalizedPath, environment);
-                    this.projectSelectionRevisions.set(
-                        normalizedPath,
-                        (this.projectSelectionRevisions.get(normalizedPath) ?? 0) + 1,
+                if (environment) {
+                    const written = await setSystemEnvForWorkspacesIfUnchanged(
+                        writable.map((p) => p.uri.fsPath),
+                        expected,
+                        environment.environmentPath.fsPath,
+                        false,
                     );
-                    if (b?.envId.id !== environment?.envId.id) {
-                        this._onDidChangeEnvironment.fire({ uri: p.uri, old: b, new: environment });
+                    const writtenSet = new Set(written);
+                    const writtenPath = normalizePath(environment.environmentPath.fsPath);
+                    for (const p of projects) {
+                        if (!writtenSet.has(p.uri.fsPath)) {
+                            continue;
+                        }
+                        const current = await getSystemEnvSelectionForWorkspace(p.uri.fsPath);
+                        if (!current || normalizePath(current.path) !== writtenPath) {
+                            continue;
+                        }
+                        if (
+                            this.projectSelectionRevisions.get(normalizePath(p.uri.fsPath)) !==
+                            revisions.get(p.uri.fsPath)
+                        ) {
+                            continue;
+                        }
+                        const normalizedPath = normalizePath(p.uri.fsPath);
+                        const b = this.fsPathToEnv.get(normalizedPath);
+                        this.fsPathToEnv.set(normalizedPath, environment);
+                        this.projectSelectionRevisions.set(
+                            normalizedPath,
+                            (this.projectSelectionRevisions.get(normalizedPath) ?? 0) + 1,
+                        );
+                        if (b?.envId.id !== environment?.envId.id) {
+                            this._onDidChangeEnvironment.fire({ uri: p.uri, old: b, new: environment });
+                        }
+                    }
+                } else {
+                    // A stale "no environment" result only removes saved automatic picks.
+                    const written = await setSystemEnvForWorkspacesIfUnchanged(
+                        writable.map((p) => p.uri.fsPath),
+                        expected,
+                        undefined,
+                    );
+                    const writtenSet = new Set(written);
+                    for (const p of projects) {
+                        if (!writtenSet.has(p.uri.fsPath)) {
+                            continue;
+                        }
+                        const current = await getSystemEnvSelectionForWorkspace(p.uri.fsPath);
+                        if (current) {
+                            continue;
+                        }
+                        if (
+                            this.projectSelectionRevisions.get(normalizePath(p.uri.fsPath)) !==
+                            revisions.get(p.uri.fsPath)
+                        ) {
+                            continue;
+                        }
+                        const normalizedPath = normalizePath(p.uri.fsPath);
+                        const b = this.fsPathToEnv.get(normalizedPath);
+                        this.fsPathToEnv.delete(normalizedPath);
+                        this.projectSelectionRevisions.set(
+                            normalizedPath,
+                            (this.projectSelectionRevisions.get(normalizedPath) ?? 0) + 1,
+                        );
+                        if (b) {
+                            this._onDidChangeEnvironment.fire({ uri: p.uri, old: b, new: environment });
+                        }
                     }
                 }
                 return;

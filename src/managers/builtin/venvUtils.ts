@@ -259,36 +259,61 @@ export async function getVenvForWorkspace(fsPath: string): Promise<string | unde
     return selection?.path;
 }
 
+/**
+ * Runs workspace-selection writes to one storage key one at a time. Every writer reads the
+ * stored object, compares or mutates it, and writes it back, so two writers starting from an
+ * absent key would each allocate their own object and the last write would silently drop the
+ * other's entries. Serializing the whole read and write per key makes a concurrent write
+ * either land before this one, so the comparison sees it, or after it, so it wins.
+ */
+const workspaceWriteQueues = new Map<string, Promise<void>>();
+
+function runSerializedWorkspaceWrite<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = workspaceWriteQueues.get(key) ?? Promise.resolve();
+    const result = previous.then(task, task);
+    workspaceWriteQueues.set(
+        key,
+        result.then(
+            () => undefined,
+            () => undefined,
+        ),
+    );
+    return result;
+}
+
 export async function setVenvForWorkspace(
     fsPath: string,
     envPath: string | undefined,
     explicit = true,
 ): Promise<void> {
-    const state = await getWorkspacePersistentState();
-    const data: { [key: string]: PersistedVenvWorkspaceSelection } = (await state.get(VENV_WORKSPACE_KEY)) ?? {};
-    if (envPath) {
-        // Never downgrade a saved explicit selection: startup re-saves the environment it
-        // recovered from the manager, and that environment may be an explicit user choice.
-        if (!explicit) {
-            const saved = toVenvWorkspaceSelection(data[fsPath]);
-            if (saved?.explicit && normalizePath(saved.path) === normalizePath(envPath)) {
-                explicit = true;
+    return runSerializedWorkspaceWrite(VENV_WORKSPACE_KEY, async () => {
+        const state = await getWorkspacePersistentState();
+        const data: { [key: string]: PersistedVenvWorkspaceSelection } =
+            (await state.get(VENV_WORKSPACE_KEY)) ?? {};
+        if (envPath) {
+            // Never downgrade a saved explicit selection: startup re-saves the environment it
+            // recovered from the manager, and that environment may be an explicit user choice.
+            if (!explicit) {
+                const saved = toVenvWorkspaceSelection(data[fsPath]);
+                if (saved?.explicit && normalizePath(saved.path) === normalizePath(envPath)) {
+                    explicit = true;
+                }
             }
-        }
-        // An activated environment is an explicit user choice too: when the environment
-        // being saved is the activated one (or lives inside it), keep it explicit even
-        // when nothing was persisted for the workspace yet.
-        if (!explicit && process.env.VIRTUAL_ENV) {
-            const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
-            if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
-                explicit = true;
+            // An activated environment is an explicit user choice too: when the environment
+            // being saved is the activated one (or lives inside it), keep it explicit even
+            // when nothing was persisted for the workspace yet.
+            if (!explicit && process.env.VIRTUAL_ENV) {
+                const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
+                if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+                    explicit = true;
+                }
             }
+            data[fsPath] = { path: envPath, explicit };
+        } else {
+            delete data[fsPath];
         }
-        data[fsPath] = { path: envPath, explicit };
-    } else {
-        delete data[fsPath];
-    }
-    await state.set(VENV_WORKSPACE_KEY, data);
+        await state.set(VENV_WORKSPACE_KEY, data);
+    });
 }
 
 export async function setVenvForWorkspaces(
@@ -296,37 +321,40 @@ export async function setVenvForWorkspaces(
     envPath: string | undefined,
     explicit = true,
 ): Promise<void> {
-    const state = await getWorkspacePersistentState();
-    const data: { [key: string]: PersistedVenvWorkspaceSelection } = (await state.get(VENV_WORKSPACE_KEY)) ?? {};
-    fsPaths.forEach((s) => {
-        if (envPath) {
-            let flag = explicit;
-            if (!flag) {
-                const saved = toVenvWorkspaceSelection(data[s]);
-                if (saved?.explicit && normalizePath(saved.path) === normalizePath(envPath)) {
-                    flag = true;
+    return runSerializedWorkspaceWrite(VENV_WORKSPACE_KEY, async () => {
+        const state = await getWorkspacePersistentState();
+        const data: { [key: string]: PersistedVenvWorkspaceSelection } =
+            (await state.get(VENV_WORKSPACE_KEY)) ?? {};
+        fsPaths.forEach((s) => {
+            if (envPath) {
+                let flag = explicit;
+                if (!flag) {
+                    const saved = toVenvWorkspaceSelection(data[s]);
+                    if (saved?.explicit && normalizePath(saved.path) === normalizePath(envPath)) {
+                        flag = true;
+                    }
                 }
-            }
-            if (!flag && process.env.VIRTUAL_ENV) {
-                const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
-                if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
-                    flag = true;
+                if (!flag && process.env.VIRTUAL_ENV) {
+                    const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
+                    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+                        flag = true;
+                    }
                 }
+                data[s] = { path: envPath, explicit: flag };
+            } else {
+                delete data[s];
             }
-            data[s] = { path: envPath, explicit: flag };
-        } else {
-            delete data[s];
-        }
+        });
+        await state.set(VENV_WORKSPACE_KEY, data);
     });
-    await state.set(VENV_WORKSPACE_KEY, data);
 }
 
 /**
  * Writes the saved selection only when the stored entry still matches the expected one.
- * The comparison and the mutation happen in the same synchronous block after the state
- * read, so a selection saved concurrently is never silently overwritten or deleted:
- * a concurrent write either lands before the read, and the check fails, or after this
- * write, and it wins. Returns true when the write happened.
+ * Writes to the key are serialized, and the comparison and the mutation happen in the same
+ * synchronous block after the state read, so a selection saved concurrently is never silently
+ * overwritten or deleted: a concurrent write either lands before this one, and the check
+ * fails, or after this write, and it wins. Returns true when the write happened.
  */
 export async function setVenvForWorkspaceIfUnchanged(
     fsPath: string,
@@ -334,34 +362,37 @@ export async function setVenvForWorkspaceIfUnchanged(
     envPath: string | undefined,
     explicit = true,
 ): Promise<boolean> {
-    const state = await getWorkspacePersistentState();
-    const data: { [key: string]: PersistedVenvWorkspaceSelection } = (await state.get(VENV_WORKSPACE_KEY)) ?? {};
-    const current = toVenvWorkspaceSelection(data[fsPath]);
-    if (!selectionsEqual(current, expected)) {
-        return false;
-    }
-    if (envPath) {
-        // As in setVenvForWorkspace, an activated environment stays explicit.
-        if (!explicit && process.env.VIRTUAL_ENV) {
-            const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
-            if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
-                explicit = true;
-            }
+    return runSerializedWorkspaceWrite(VENV_WORKSPACE_KEY, async () => {
+        const state = await getWorkspacePersistentState();
+        const data: { [key: string]: PersistedVenvWorkspaceSelection } =
+            (await state.get(VENV_WORKSPACE_KEY)) ?? {};
+        const current = toVenvWorkspaceSelection(data[fsPath]);
+        if (!selectionsEqual(current, expected)) {
+            return false;
         }
-        data[fsPath] = { path: envPath, explicit };
-    } else {
-        delete data[fsPath];
-    }
-    await state.set(VENV_WORKSPACE_KEY, data);
-    return true;
+        if (envPath) {
+            // As in setVenvForWorkspace, an activated environment stays explicit.
+            if (!explicit && process.env.VIRTUAL_ENV) {
+                const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
+                if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+                    explicit = true;
+                }
+            }
+            data[fsPath] = { path: envPath, explicit };
+        } else {
+            delete data[fsPath];
+        }
+        await state.set(VENV_WORKSPACE_KEY, data);
+        return true;
+    });
 }
 
 /**
  * Writes the saved selections for several workspaces, but only for the workspaces whose stored
- * entry still matches the expected one. The comparisons and the mutations happen in the same
- * synchronous block after the state read, so a selection saved concurrently is never silently
- * overwritten or deleted. Returns the fsPaths that were actually written, so callers only apply
- * the change in memory for those workspaces.
+ * entry still matches the expected one. Writes to the key are serialized, and the comparisons
+ * and the mutations happen in the same synchronous block after the state read, so a selection
+ * saved concurrently is never silently overwritten or deleted. Returns the fsPaths that were
+ * actually written, so callers only apply the change in memory for those workspaces.
  */
 export async function setVenvForWorkspacesIfUnchanged(
     fsPaths: string[],
@@ -369,32 +400,35 @@ export async function setVenvForWorkspacesIfUnchanged(
     envPath: string | undefined,
     explicit = true,
 ): Promise<string[]> {
-    const state = await getWorkspacePersistentState();
-    const data: { [key: string]: PersistedVenvWorkspaceSelection } = (await state.get(VENV_WORKSPACE_KEY)) ?? {};
-    const written: string[] = [];
-    for (const fsPath of fsPaths) {
-        if (!selectionsEqual(toVenvWorkspaceSelection(data[fsPath]), expected.get(fsPath))) {
-            continue;
-        }
-        if (envPath) {
-            // As in setVenvForWorkspaces, an activated environment stays explicit.
-            let flag = explicit;
-            if (!flag && process.env.VIRTUAL_ENV) {
-                const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
-                if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
-                    flag = true;
-                }
+    return runSerializedWorkspaceWrite(VENV_WORKSPACE_KEY, async () => {
+        const state = await getWorkspacePersistentState();
+        const data: { [key: string]: PersistedVenvWorkspaceSelection } =
+            (await state.get(VENV_WORKSPACE_KEY)) ?? {};
+        const written: string[] = [];
+        for (const fsPath of fsPaths) {
+            if (!selectionsEqual(toVenvWorkspaceSelection(data[fsPath]), expected.get(fsPath))) {
+                continue;
             }
-            data[fsPath] = { path: envPath, explicit: flag };
-        } else {
-            delete data[fsPath];
+            if (envPath) {
+                // As in setVenvForWorkspaces, an activated environment stays explicit.
+                let flag = explicit;
+                if (!flag && process.env.VIRTUAL_ENV) {
+                    const rel = path.relative(process.env.VIRTUAL_ENV, envPath);
+                    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+                        flag = true;
+                    }
+                }
+                data[fsPath] = { path: envPath, explicit: flag };
+            } else {
+                delete data[fsPath];
+            }
+            written.push(fsPath);
         }
-        written.push(fsPath);
-    }
-    if (written.length > 0) {
-        await state.set(VENV_WORKSPACE_KEY, data);
-    }
-    return written;
+        if (written.length > 0) {
+            await state.set(VENV_WORKSPACE_KEY, data);
+        }
+        return written;
+    });
 }
 
 export async function getVenvForGlobal(): Promise<string | undefined> {
